@@ -1,0 +1,165 @@
+From: FTTR maintainers
+Subject: [PATCH] net: airoha: drain all FTTR VLAN flow paths on policy changes
+
+FTTR bridge tuples can keep a VLAN netdev's ingress ifindex. On AN4475-G2
+these netdevs can reach fttr128. Reducing the direction mask closes
+admission for new rules, but an existing fttr128 flow survives because the
+cleanup only visits fttr0..fttr16. It keeps forwarding in hardware.
+
+Find 802.1ad FTTR ports by their lower device, and use the same predicate
+to identify unresolved bridge paths and to drain their rules. Visit each
+affected bridge once, including a bridge with only high-numbered FTTR
+ports. Preserve coverage of the native HM2004-DU FMCS port names.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -34,14 +34,59 @@
+  */
+ static unsigned int fttr_offload_directions = 7;
+ 
++static bool airoha_fttr_vlan_dev(struct net_device *dev,
++				 struct net_device *lower)
++{
++	return dev && lower && is_vlan_dev(dev) &&
++	       vlan_dev_real_dev(dev) == lower &&
++	       vlan_dev_vlan_proto(dev) == htons(ETH_P_8021AD);
++}
++
++static bool airoha_fttr_port(struct net_device *dev, struct net_device *lower)
++{
++	const char *name = dev->name;
++
++	if (dev == lower || airoha_fttr_vlan_dev(dev, lower))
++		return true;
++	if (is_vlan_dev(dev) || strncmp(name, "fttr", 4))
++		return false;
++
++	/* Native FMCS VPORTs have no VLAN lower-device relationship. */
++	return (name[4] >= '1' && name[4] <= '9' && !name[5]) ||
++	       (name[4] == '1' && name[5] >= '0' && name[5] <= '6' &&
++		!name[6]);
++}
++
++static bool airoha_fttr_bridge_alias(struct net_device *dev,
++				    struct net_device *lower)
++{
++	struct net_device *port;
++	struct list_head *iter;
++	bool alias = false;
++
++	if (!dev || !netif_is_bridge_master(dev))
++		return false;
++
++	rcu_read_lock();
++	iter = &dev->adj_list.lower;
++	while ((port = netdev_next_lower_dev_rcu(dev, &iter))) {
++		if (airoha_fttr_port(port, lower)) {
++			alias = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++
++	return alias;
++}
++
+ static int airoha_fttr_directions_set(const char *val,
+                                     const struct kernel_param *kp)
+ {
+-	struct net_device *lower;
++	struct net_device *lower, *dev;
+ 	void (*cleanup)(struct net_device *);
+-	char name[IFNAMSIZ];
+ 	unsigned int mask;
+-	int i, err = kstrtouint(val, 0, &mask);
++	int err = kstrtouint(val, 0, &mask);
+ 
+ 	if (err)
+ 		return err;
+@@ -54,21 +99,15 @@
+ 	synchronize_net();
+ 	/* Ethernet can be built-in while nf_flow_table is a module. */
+ 	cleanup = symbol_get(nf_flow_table_cleanup);
+-	/* Bridge tuples retain logical ingress ifindices, routed ones use fttr0. */
+-	for (i = 0; cleanup && i <= 16; i++) {
+-		snprintf(name, sizeof(name), "fttr%d", i);
+-		lower = __dev_get_by_name(&init_net, name);
+-		if (lower) {
+-			struct net_device *master;
+-
+-			cleanup(lower);
+-			master = netdev_master_upper_dev_get(lower);
+-			if (master && netif_is_bridge_master(master))
+-				cleanup(master);
+-		}
+-	}
+-	if (cleanup)
++	if (cleanup) {
++		lower = __dev_get_by_name(&init_net, "fttr0");
++		/* Tuples can retain the physical port, VPORT or bridge ifindex. */
++		for_each_netdev(&init_net, dev)
++			if (airoha_fttr_port(dev, lower) ||
++			    airoha_fttr_bridge_alias(dev, lower))
++				cleanup(dev);
+ 		symbol_put(nf_flow_table_cleanup);
++	}
+ 	WRITE_ONCE(fttr_offload_directions, mask);
+ unlock:
+ 	rtnl_unlock();
+@@ -84,38 +123,6 @@
+ MODULE_PARM_DESC(fttr_offload_directions,
+                 "FTTR PPE directions: bit0=upstream bit1=downstream bit2=ONU pair");
+ 
+-static bool airoha_fttr_bridge_alias(struct net_device *dev)
+-{
+-	struct net_device *port;
+-	char name[IFNAMSIZ];
+-	bool alias = false;
+-	int i;
+-
+-	if (!dev || !netif_is_bridge_master(dev))
+-		return false;
+-	for (i = 1; i <= 16; i++) {
+-		snprintf(name, sizeof(name), "fttr%d", i);
+-		port = dev_get_by_name(dev_net(dev), name);
+-		if (!port)
+-			continue;
+-		rcu_read_lock();
+-		alias = netdev_master_upper_dev_get_rcu(port) == dev;
+-		rcu_read_unlock();
+-		dev_put(port);
+-		if (alias)
+-			break;
+-	}
+-	return alias;
+-}
+-
+-static bool airoha_fttr_vlan_dev(struct net_device *dev,
+-				 struct net_device *lower)
+-{
+-	return dev && lower && is_vlan_dev(dev) &&
+-	       vlan_dev_real_dev(dev) == lower &&
+-	       vlan_dev_vlan_proto(dev) == htons(ETH_P_8021AD);
+-}
+-
+ static bool airoha_fttr_direction_allowed(struct airoha_eth *eth,
+                                          struct flow_cls_offload *f)
+ {
+@@ -138,7 +145,7 @@
+ 		return false;
+ 	}
+ 	ingress = dev_get_by_index(dev_net(lower), meta.key->ingress_ifindex);
+-	if (airoha_fttr_bridge_alias(ingress)) {
++	if (airoha_fttr_bridge_alias(ingress, lower)) {
+ 		dev_put(ingress);
+ 		dev_put(lower);
+ 		return false;
+@@ -149,7 +156,7 @@
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		if (act->id != FLOW_ACTION_REDIRECT)
+ 			continue;
+-		if (airoha_fttr_bridge_alias(act->dev)) {
++		if (airoha_fttr_bridge_alias(act->dev, lower)) {
+ 			dev_put(lower);
+ 			return false;
+ 		}
