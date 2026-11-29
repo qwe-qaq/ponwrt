@@ -9,14 +9,13 @@ ppe_debug parameter under /sys/module/airoha_eth/parameters at runtime.
 
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -9,6 +9,7 @@
+@@ -9,5 +9,6 @@
  #include <linux/ipv6.h>
  #include <linux/of_platform.h>
  #include <linux/platform_device.h>
 +#include <linux/moduleparam.h>
  #include <linux/rhashtable.h>
  #include <net/ipv6.h>
- #include <linux/if_vlan.h>
 @@ -23,6 +24,17 @@
  DEFINE_MUTEX(flow_offload_mutex);
  static DEFINE_SPINLOCK(ppe_lock);
@@ -175,15 +174,12 @@ ppe_debug parameter under /sys/module/airoha_eth/parameters at runtime.
  	e = kzalloc(sizeof(*e), GFP_KERNEL);
  	if (!e)
  		return -ENOMEM;
-@@ -1452,6 +1514,7 @@
+@@ -1452,10 +1514,12 @@
  	e->egress_dev = egress_dev;
  	memcpy(&e->data, &hwe, sizeof(e->data));
  
 +	*stage = "commit-template";
  	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
- 	if (err)
- 		goto free_entry;
-@@ -1457,6 +1520,7 @@
  	if (err)
  		goto free_entry;
  
