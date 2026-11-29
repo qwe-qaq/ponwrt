@@ -171,7 +171,7 @@ apk del luci-app-zn515xg-hw && reboot
 | CPU 占用率 + 实时主频 | `/proc/stat` 相邻两次采样差分、`getCPUInfo` 里的 `(900MHz, …)` |
 | Pon 端口速率 | `/sys/class/net/pon0/statistics/{rx,tx}_bytes` 两次采样差分，单位 **Mibit/s**（1024×1024 bit/s） |
 | 连接数（含卸载标记） | `/proc/net/nf_conntrack` 计数 + `[HW_OFFLOAD]` 标记 |
-| 硬件卸载是否生效 | `/sys/kernel/debug/ppe/config` 的 `npu_attached` |
+| 硬件卸载是否生效 | `/sys/kernel/debug/ppe/config` 的 `ppe_initialized` 或 `npu_attached` |
 
 一次性读全部数据的 helper 是 `/usr/sbin/515xg-connstat`（连接数和光口字节共用一次 exec，
 不会把 `nf_conntrack` 扫两遍）。ACL 在 `files/luci-status-hardware.json`。
@@ -224,7 +224,7 @@ apk del luci-app-zn515xg-hw && reboot
 
 * **「Pon 端口速率」显示 0** —— 这张卡读的是 PON 光口字节数。设备没插光纤 / PON 没起来
   （例如 WAN 走的是以太网口 + PPPoE）时速率就是 0。
-* **「硬件卸载」显示待命** —— `npu_attached` 是**懒挂载**（唯一赋值点在有流卸载时触发），
+* **「硬件卸载」显示待命** —— `ppe_initialized` / `npu_attached` 是**懒初始化**（唯一赋值点在有流卸载时触发），
   没有卸载流的时候它就是 0，有流量后自动变化，不是功能坏了。
 * 温度 / CPU 占用率 / 连接数三项只依赖 `/sys/class/thermal`、`/proc/stat`、
   `/proc/net/nf_conntrack`，任何 OpenWrt 设备都有；**只有速率卡和卸载标记是这型号专有的**。

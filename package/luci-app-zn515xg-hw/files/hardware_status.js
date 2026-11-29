@@ -23,7 +23,7 @@
  *   up/down rate   same helper - it also reports the pon0 octet counters, so
  *                  the rate is a delta between two polls, like the CPU usage.
  *                  Reported in Mibit/s (1024*1024 bit/s)
- *   offload state  /sys/kernel/debug/ppe/config                 (npu_attached)
+ *   offload state  /sys/kernel/debug/ppe/config                 (ppe_initialized / npu_attached)
  *
  * The optical front-end (EN7572) DDMI temperature in
  * /sys/kernel/debug/airoha-xpon-pon0/frontend is deliberately *not* read: the
@@ -91,12 +91,18 @@ function readWifiTemp() {
 	return probe(0);
 }
 
-/* 1 = PPE attached (hardware offload usable), 0 = not attached, null = unknown */
+/* 1 = PPE active (hardware offload usable), 0 = not initialized, null = unknown.
+ * AN7581 direct CPU PPE init leaves npu_attached at 0 and sets ppe_initialized: 1;
+ * older NPU-initialized builds set npu_attached: 1. Accept either flag. */
 function readNpuAttached() {
 	return fs.trimmed(PPE_CONFIG).then(function(s) {
-		var m = s.match(/^npu_attached:\s*(\d+)\s*$/m);
+		var p = s.match(/^ppe_initialized:\s*(\d+)\s*$/m);
+		var n = s.match(/^npu_attached:\s*(\d+)\s*$/m);
 
-		return m ? parseInt(m[1]) : null;
+		if ((p && parseInt(p[1]) > 0) || (n && parseInt(n[1]) > 0))
+			return 1;
+
+		return (p || n) ? 0 : null;
 	});
 }
 
