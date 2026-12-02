@@ -244,6 +244,16 @@
 	#size-cells = <2>;
 	ranges;
 
+	qdma0_buf: qdma0-buf@87000000 {
+		no-map;
+		reg = <0x0 0x87000000 0x0 0x800000>;
+	};
+
+	qdma1_buf: qdma1-buf@89000000 {
+		no-map;
+		reg = <0x0 0x89000000 0x0 0x400000>;
+	};
+
 	npu_pkt: npu-pkt@94000000 {
 		no-map;
 		reg = <0x0 0x94000000 0x0 0x1000000>;
@@ -265,6 +275,8 @@
 };
 
 &eth {
+	memory-region = <&qdma0_buf>, <&qdma1_buf>;
+	memory-region-names = "qdma0-buf", "qdma1-buf";
 	status = "okay";
 };
 
