@@ -7,8 +7,20 @@ on FIN, station, BSS, WED or independent idle collection.
 
 Use optional PPE operations to avoid new module symbol dependencies.
 
+Refreshed for the current 6.18.60 Airoha patch chain (931 binding
+diagnostics + WAN IPv6 PPPoE fix / 936-937 FTTR 8021AD / 951-02 bridge TTL /
+990-02 WED / 991 direct CPU programming / 992 WED adaptations / 996 WLAN RX
+fastpath / 998-03 cached-state reset / 998-04 FIN revalidation).  Two hunks
+in airoha_ppe_foe_insert_entry() no longer matched: 931-diagnostics added a
+ppe_diag() line after the state read, and the 931 PPPoE fix re-anchored and
+commented the non-BRIDGE guard.  The intra-BSS semantics are merged into the
+current function body: the FIN relearn hook runs right after the FOE lookup,
+the BIND check also considers slots[hash].owner, and the non-BRIDGE path
+calls airoha_intra_check(..., false) before still taking goto unlock (the
+931 guard is preserved; the hook's return value is ignored as in the
+original).  All four file sections are regenerated for patch --fuzz=0.
+
 ---
-diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
 @@ -565,6 +565,7 @@
@@ -65,7 +77,6 @@ diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/air
  
  	struct airoha_foe_stats *foe_stats;
  	dma_addr_t foe_stats_dma;
-diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
 @@ -6,6 +6,8 @@
@@ -77,20 +88,20 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  #include <linux/ipv6.h>
  #include <linux/of_platform.h>
  #include <linux/platform_device.h>
-@@ -25,6 +27,12 @@
-  */
+@@ -31,6 +33,12 @@
  DEFINE_MUTEX(flow_offload_mutex);
  static DEFINE_SPINLOCK(ppe_lock);
-+
+ 
 +static void airoha_intra_evict(struct airoha_ppe *ppe, u32 hash);
 +static void airoha_intra_nf_replace(struct airoha_ppe *ppe,
 +				    struct airoha_foe_entry *entry);
 +static bool airoha_intra_check(struct airoha_ppe *ppe, struct sk_buff *skb,
 +			       u16 hash, bool fin);
- 
- static const struct rhashtable_params airoha_flow_table_params = {
- 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
-@@ -951,7 +959,8 @@
++
+ /* HM2004-DU reserves fttr0 as the physical FTTR transport device.
+  * Bits: 0 = FTTR -> external, 1 = external -> FTTR, 2 = FTTR -> FTTR.
+  * Preserve existing behavior until the userspace owner applies its policy.
+@@ -1120,7 +1128,8 @@
  	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
  	int len;
  
@@ -100,7 +111,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  		return false;
  
  	if (type > PPE_PKT_TYPE_IPV4_DSLITE)
-@@ -983,9 +992,9 @@
+@@ -1152,9 +1161,9 @@
  					REG_PPE_RAM_CTRL(ppe2));
  }
  
@@ -113,7 +124,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  {
  	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
  	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
-@@ -1018,19 +1027,44 @@
+@@ -1190,19 +1199,44 @@
  	return err;
  }
  
@@ -147,7 +158,6 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 -					  AIROHA_FOE_STATE_INVALID);
 -		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
 -		e->hash = 0xffff;
--	}
 +	if (e->hash != 0xffff &&
 +	    ppe->slots[e->hash].owner == AIROHA_PPE_SLOT_OWNER_NF &&
 +	    ppe->slots[e->hash].generation == e->slot_gen) {
@@ -160,12 +170,12 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 +		}
 +		ppe->slots[e->hash].owner = AIROHA_PPE_SLOT_OWNER_NONE;
 +		ppe->slots[e->hash].generation++;
-+	}
+ 	}
 +	e->hash = 0xffff;
  	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
  		hlist_del_init(&e->l2_subflow_node);
  		kfree(e);
-@@ -1157,6 +1191,8 @@
+@@ -1332,6 +1366,8 @@
  	hwe.bridge.data = e->data.bridge.data;
  commit:
  	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
@@ -174,20 +184,24 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  
  	return 0;
  }
-@@ -1182,8 +1218,11 @@
+@@ -1357,11 +1393,15 @@
  	if (!hwe)
  		goto unlock;
  
 +	if (fin_relearn && airoha_intra_check(ppe, skb, hash, true))
 +		goto unlock;
++
  	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+ 	ppe_diag(ppe->eth, "learn hash=%u state=%u type=%u ib1=%08x\n",
+ 		 hash, state, (u32)FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
+ 				      hwe->ib1), hwe->ib1);
 -	if (state == AIROHA_FOE_STATE_BIND)
 +	if (state == AIROHA_FOE_STATE_BIND &&
 +	    ppe->slots[hash].owner != AIROHA_PPE_SLOT_OWNER_INTRA)
  		goto unlock;
  	if (fin_relearn && !airoha_ppe_fin_data_skb(skb, hwe))
  		goto unlock;
-@@ -1219,6 +1258,7 @@
+@@ -1401,6 +1441,7 @@
  		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
  		commit_done = true;
  		e->hash = hash;
@@ -195,19 +209,19 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	}
  
  	if (commit_done)
-@@ -1226,8 +1266,10 @@
- 	if (fin_relearn)
- 		goto unlock;
- 
--	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
-+	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE) {
+@@ -1418,8 +1459,10 @@
+ 	 * L2B entries reach l2_lookup through the explicit jump above.
+ 	 */
+ 	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) !=
+-	    PPE_PKT_TYPE_BRIDGE)
++	    PPE_PKT_TYPE_BRIDGE) {
 +		airoha_intra_check(ppe, skb, hash, false);
  		goto unlock;
 +	}
  
  l2_lookup:
  	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
-@@ -1273,6 +1315,7 @@
+@@ -1465,6 +1508,7 @@
  	e->hash = 0xffff;
  
  	spin_lock_bh(&ppe_lock);
@@ -215,39 +229,31 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
  	spin_unlock_bh(&ppe_lock);
  
-@@ -1313,17 +1356,24 @@
+@@ -1505,14 +1549,21 @@
  		u32 ib1, state;
  		int idle;
  
--		hwe = airoha_ppe_foe_get_entry_locked(ppe, iter->hash);
--		if (!hwe)
--			continue;
--
--		ib1 = READ_ONCE(hwe->ib1);
--		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
--		if (state != AIROHA_FOE_STATE_BIND) {
 +		if (iter->hash == 0xffff ||
 +		    ppe->slots[iter->hash].owner != AIROHA_PPE_SLOT_OWNER_NF ||
 +		    ppe->slots[iter->hash].generation != iter->slot_gen) {
- 			iter->hash = 0xffff;
- 			airoha_ppe_foe_remove_flow(ppe, iter);
- 			continue;
- 		}
-+		hwe = airoha_ppe_foe_get_entry_locked(ppe, iter->hash);
-+		if (!hwe)
-+			continue;
-+
-+		ib1 = READ_ONCE(hwe->ib1);
-+		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
-+		if (state != AIROHA_FOE_STATE_BIND ||
-+		    !airoha_ppe_foe_compare_entry(iter, hwe)) {
++			iter->hash = 0xffff;
 +			airoha_ppe_foe_remove_flow(ppe, iter);
 +			continue;
 +		}
+ 		hwe = airoha_ppe_foe_get_entry_locked(ppe, iter->hash);
+ 		if (!hwe)
+ 			continue;
  
- 		idle = airoha_ppe_get_entry_idle_time(ppe, ib1);
- 		if (idle >= min_idle)
-@@ -1349,6 +1399,11 @@
+ 		ib1 = READ_ONCE(hwe->ib1);
+ 		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
+-		if (state != AIROHA_FOE_STATE_BIND) {
+-			iter->hash = 0xffff;
++		if (state != AIROHA_FOE_STATE_BIND ||
++		    !airoha_ppe_foe_compare_entry(iter, hwe)) {
+ 			airoha_ppe_foe_remove_flow(ppe, iter);
+ 			continue;
+ 		}
+@@ -1541,6 +1592,11 @@
  
  	if (e->hash == 0xffff)
  		goto unlock;
@@ -259,7 +265,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  
  	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
  	if (!hwe_p)
-@@ -1356,6 +1411,8 @@
+@@ -1548,6 +1604,8 @@
  
  	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
  	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
@@ -268,11 +274,10 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  		e->hash = 0xffff;
  		goto unlock;
  	}
-@@ -1372,6 +1429,645 @@
- 
+@@ -1565,6 +1623,645 @@
  	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
  }
-+
+ 
 +#ifndef AIROHA_INTRA_H
 +#define AIROHA_INTRA_H
 +
@@ -911,10 +916,11 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 +DEFINE_SHOW_ATTRIBUTE(airoha_intra);
 +
 +#endif
- 
- static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
- 					   struct flow_cls_offload *f)
-@@ -2322,6 +3018,9 @@
++
+ static int airoha_ppe_flow_offload_replace_impl(struct airoha_eth *eth,
+ 			struct flow_cls_offload *f, const char **stage)
+ {
+@@ -2699,6 +3396,9 @@
  
  	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
  	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
@@ -924,7 +930,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	ppe->dev.ops.check_skb_reason = airoha_ppe_check_skb_reason;
  	ppe->dev.priv = ppe;
  	ppe->eth = eth;
-@@ -2329,6 +3028,11 @@
+@@ -2706,6 +3406,11 @@
  	INIT_LIST_HEAD(&ppe->wed_block_cb_list);
  
  	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
@@ -936,7 +942,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
  	ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
  				       GFP_KERNEL);
-@@ -2372,6 +3076,9 @@
+@@ -2749,6 +3454,9 @@
  	err = airoha_ppe_debugfs_init(ppe);
  	if (err)
  		goto error_l2_flow_table_destroy;
@@ -944,9 +950,9 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 +			    &airoha_intra_fops);
 +	schedule_delayed_work(&ppe->intra_gc, 2 * HZ);
  
- 	return 0;
- 
-@@ -2387,7 +3094,20 @@
+ 	err = flow_indr_dev_register(airoha_ppe_indr_setup_cb, eth);
+ 	if (err)
+@@ -2770,8 +3478,21 @@
  {
  	struct airoha_ppe *ppe = eth->ppe;
  	struct airoha_npu *npu;
@@ -954,7 +960,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 +	struct hlist_node *next;
 +	unsigned int bucket;
  	bool was_initialized;
-+
+ 
 +	spin_lock_bh(&ppe_lock);
 +	ppe->intra_stopping = true;
 +	spin_unlock_bh(&ppe_lock);
@@ -964,10 +970,11 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 +		hlist_for_each_entry_safe(flow, next, &ppe->intra_flows[bucket], node)
 +			airoha_intra_free(ppe, flow);
 +	spin_unlock_bh(&ppe_lock);
++
+ 	flow_indr_dev_unregister(airoha_ppe_indr_setup_cb, eth,
+ 				 airoha_ppe_indr_release);
  
- 	mutex_lock(&flow_offload_mutex);
- 
-@@ -2410,6 +3130,16 @@
+@@ -2796,6 +3517,16 @@
  
  	mutex_unlock(&flow_offload_mutex);
  
@@ -984,7 +991,6 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	rhashtable_destroy(&eth->ppe->l2_flows);
  	rhashtable_destroy(&eth->flow_table);
  	debugfs_remove(eth->ppe->debugfs_dir);
-diff --git a/drivers/net/ethernet/airoha/airoha_wed.c b/drivers/net/ethernet/airoha/airoha_wed.c
 --- a/drivers/net/ethernet/airoha/airoha_wed.c
 +++ b/drivers/net/ethernet/airoha/airoha_wed.c
 @@ -610,6 +610,12 @@
@@ -1000,7 +1006,6 @@ diff --git a/drivers/net/ethernet/airoha/airoha_wed.c b/drivers/net/ethernet/air
  	airoha_wed_info(dev, "stop: running=%d irq_mask=%08x int_status=%08x\n",
  			dev->running, wed_r32(dev, MTK_WED_INT_MASK),
  			wed_r32(dev, MTK_WED_INT_STATUS));
-diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
 --- a/include/linux/soc/airoha/airoha_offload.h
 +++ b/include/linux/soc/airoha/airoha_offload.h
 @@ -16,8 +16,25 @@
@@ -1029,11 +1034,10 @@ diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoh
  		int (*setup_tc_block_cb)(struct airoha_ppe_dev *dev,
  					 void *type_data);
  		void (*check_skb)(struct airoha_ppe_dev *dev,
-@@ -30,6 +47,44 @@
- 
+@@ -31,6 +48,44 @@
  	void *priv;
  };
-+
+ 
 +static inline void
 +airoha_ppe_intra_observe(struct airoha_ppe_dev *dev, struct sk_buff *skb,
 +			 const struct airoha_intra_meta *meta)
@@ -1071,6 +1075,7 @@ diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoh
 +	if (dev && dev->ops.intra_flush)
 +		dev->ops.intra_flush(dev, wed_id, -1, -1, NULL);
 +}
- 
++
  #if (IS_BUILTIN(CONFIG_NET_AIROHA) || IS_MODULE(CONFIG_NET_AIROHA))
  struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev);
+ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev);
