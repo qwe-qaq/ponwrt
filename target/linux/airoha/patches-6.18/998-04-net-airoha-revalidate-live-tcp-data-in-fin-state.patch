@@ -14,19 +14,28 @@ from this recovery event. The existing per-slot learning throttle applies.
 
 The mt76 caller remains opt-in and requires this callback.
 
+Refreshed for the current 6.18.60 Airoha patch chain (931 binding
+diagnostics / 936-937 FTTR 8021AD / 951-02 bridge TTL / 990-02 WED / 991
+direct CPU programming / 992 WED adaptations / 996 WLAN RX fastpath /
+998-03 cached-state reset).  Two hunks no longer matched: the foe_flow
+bucket loop now logs compare-miss via ppe_diag(), and check_skb() carries a
+ppe_diag() line between the throttle timer and the insert_entry() call.
+The same FIN revalidation semantics are re-anchored, including the fifth
+fin_relearn argument that the next patch (998-10) expects.
+
 ---
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -10,6 +10,8 @@
- #include <linux/of_platform.h>
+@@ -11,6 +11,8 @@
  #include <linux/platform_device.h>
+ #include <linux/moduleparam.h>
  #include <linux/rhashtable.h>
 +#include <linux/tcp.h>
 +#include <net/ip.h>
  #include <net/ipv6.h>
  #include <net/pkt_cls.h>
  #include <net/route.h>
-@@ -1159,9 +1161,13 @@
+@@ -1334,9 +1336,13 @@
  	return 0;
  }
  
@@ -41,8 +50,8 @@ The mt76 caller remains opt-in and requires this callback.
  {
  	struct airoha_flow_table_entry *e;
  	struct airoha_foe_bridge br = {};
-@@ -1179,6 +1185,8 @@
- 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+@@ -1357,6 +1363,8 @@
+ 				      hwe->ib1), hwe->ib1);
  	if (state == AIROHA_FOE_STATE_BIND)
  		goto unlock;
 +	if (fin_relearn && !airoha_ppe_fin_data_skb(skb, hwe))
@@ -50,7 +59,7 @@ The mt76 caller remains opt-in and requires this callback.
  
  	/* Native L2B uses its learned key, not an IPv4/L4 software hash bucket. */
  	if (airoha_is_7581(ppe->eth) &&
-@@ -1189,6 +1197,8 @@
+@@ -1367,6 +1375,8 @@
  	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
  	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
  		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
@@ -59,26 +68,26 @@ The mt76 caller remains opt-in and requires this callback.
  			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
  			if (state != AIROHA_FOE_STATE_BIND) {
  				e->hash = 0xffff;
-@@ -1197,6 +1207,9 @@
+@@ -1375,6 +1385,9 @@
  			continue;
  		}
  
 +		if (fin_relearn && ((hwe->ib1 ^ e->data.ib1) &
 +				    AIROHA_FOE_IB1_BIND_PACKET_TYPE))
 +			continue;
- 		if (!airoha_ppe_foe_compare_entry(e, hwe))
- 			continue;
- 
-@@ -1210,6 +1223,8 @@
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe)) {
+ 			ppe_diag(ppe->eth,
+ 				 "compare-miss hash=%u bucket=%u cookie=%lx\n",
+@@ -1392,6 +1405,8 @@
  
  	if (commit_done)
  		goto unlock;
 +	if (fin_relearn)
 +		goto unlock;
  
- 	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
- 		goto unlock;
-@@ -2110,8 +2125,80 @@
+ 	ppe_diag(ppe->eth, "no-l4-template hash=%u bucket=%u\n",
+ 		 hash, index);
+@@ -2410,8 +2425,80 @@
  	}
  }
  
@@ -161,10 +170,10 @@ The mt76 caller remains opt-in and requires this callback.
  {
  	struct airoha_ppe *ppe = dev->priv;
  	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
-@@ -2126,7 +2213,26 @@
- 		return;
- 
+@@ -2428,7 +2515,26 @@
  	ppe->foe_check_time[hash] = now;
+ 	ppe_diag(ppe->eth, "rx-check hash=%u wlan=%u dev=%s\n",
+ 		 hash, rx_wlan, skb->dev ? skb->dev->name : "none");
 -	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
 +	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan, fin_relearn);
 +}
@@ -189,7 +198,7 @@ The mt76 caller remains opt-in and requires this callback.
  }
  
  void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
-@@ -2216,6 +2322,7 @@
+@@ -2593,6 +2699,7 @@
  
  	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
  	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
