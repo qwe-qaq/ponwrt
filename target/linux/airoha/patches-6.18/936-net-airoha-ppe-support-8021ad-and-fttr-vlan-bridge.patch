@@ -15,6 +15,14 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
    block callback so bridge flowtables containing fttr1..fttr16 bind to
    the PPE.
 
+Refreshed for the current 6.18.60 Airoha patch chain (925 PON metadata /
+932 bridge-fdb port offload / 933-935 FTTR 8021AD): hunk #4 no longer applies
+because airoha_ppe_foe_entry_prepare() was restructured (declaration reorder,
+slave_dev resolution moved before memset, dsa_port assigned later).  The same
+VPM semantics are re-anchored against the current function body.  Every
+airoha_ppe.c hunk now applies with patch --fuzz=0 against the post-935 tree.
+
+---
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
 @@ -16,6 +16,8 @@
@@ -26,7 +34,7 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  
  #include "airoha_regs.h"
  #include "airoha_eth.h"
-@@ -106,6 +108,14 @@ static bool airoha_fttr_bridge_alias(struct net_device *dev)
+@@ -106,6 +108,14 @@
  	return alias;
  }
  
@@ -41,7 +49,7 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  static bool airoha_fttr_direction_allowed(struct airoha_eth *eth,
                                           struct flow_cls_offload *f)
  {
-@@ -133,18 +143,18 @@ static bool airoha_fttr_direction_allowed(struct airoha_eth *eth,
+@@ -133,10 +143,9 @@
  		dev_put(lower);
  		return false;
  	}
@@ -53,7 +61,7 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  	flow_action_for_each(i, act, &rule->action) {
  		if (act->id != FLOW_ACTION_REDIRECT)
  			continue;
- 		if (airoha_fttr_bridge_alias(act->dev)) {
+@@ -144,7 +153,8 @@
  			dev_put(lower);
  			return false;
  		}
@@ -63,16 +71,23 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  	}
  	dev_put(lower);
  	if (!in && !out)
-@@ -574,16 +585,19 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
- 	u32 pon_tag = 0;
- 	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
+@@ -612,7 +622,7 @@
  	struct airoha_foe_mac_info_common *l2;
+ 	int wlan_etype = -EINVAL, dsa_port;
+ 	u32 pon_tag = 0;
 -	u8 smac_id = 0xf;
 +	u8 smac_id = 0xf, vpm = 0;
  
+ 	slave_dev = airoha_ppe_resolve_bridge_port(netdev, data);
+ 	if (slave_dev)
+@@ -622,11 +632,18 @@
  	memset(hwe, 0, sizeof(*hwe));
  	*egress_dev = NULL;
  
++	/* 802.1AD provider tags use VPM=2; a single 802.1Q tag uses VPM=1.
++	 * Keep VPM=0 for untagged flows instead of deriving it from the VLAN
++	 * count, which cannot distinguish the two tagged layouts.
++	 */
 +	if (data->vlan.num)
 +		vpm = data->vlan.hdr[0].proto == htons(ETH_P_8021AD) ? 2 : 1;
 +
@@ -85,9 +100,9 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num) |
  	      AIROHA_FOE_IB1_BIND_TTL;
  	hwe->ib1 = val;
-@@ -664,6 +678,10 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
- 		}
- 	}
+@@ -715,6 +732,10 @@
+ 	if (slave_dev)
+ 		dev_put(slave_dev);
  
 +	if (vpm == 2 && (wlan_etype >= 0 || dsa_port >= 0 ||
 +			 (pon_tag & AIROHA_PON_QDMA_VALID)))
@@ -96,7 +111,7 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  	if (is_multicast_ether_addr(data->eth.h_dest))
  		val |= AIROHA_FOE_IB2_MULTICAST;
  
-@@ -1528,8 +1546,10 @@ static int airoha_ppe_flow_offload_replace_impl(struct airoha_eth *eth,
+@@ -1592,8 +1613,10 @@
  		case FLOW_ACTION_CSUM:
  			break;
  		case FLOW_ACTION_VLAN_PUSH:
@@ -109,7 +124,7 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  				return -EOPNOTSUPP;
  
  			data.vlan.hdr[data.vlan.num].id = act->vlan.vid;
-@@ -1550,6 +1570,50 @@ static int airoha_ppe_flow_offload_replace_impl(struct airoha_eth *eth,
+@@ -1614,6 +1637,50 @@
  		}
  	}
  
@@ -160,7 +175,7 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  	*stage = "ether-address";
  	if (!is_valid_ether_addr(data.eth.h_source) ||
  	    !is_valid_ether_addr(data.eth.h_dest))
-@@ -2005,6 +2070,81 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
+@@ -2071,6 +2138,81 @@
  }
  EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
  
@@ -242,7 +257,7 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  int airoha_ppe_init(struct airoha_eth *eth)
  {
  	int foe_size, err, ppe_num_stats_entries;
-@@ -2066,8 +2208,14 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -2132,8 +2274,14 @@
  	if (err)
  		goto error_l2_flow_table_destroy;
  
@@ -257,7 +272,7 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  error_l2_flow_table_destroy:
  	rhashtable_destroy(&ppe->l2_flows);
  error_flow_table_destroy:
-@@ -2080,6 +2228,9 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
+@@ -2146,6 +2294,9 @@
  {
  	struct airoha_npu *npu;
  
