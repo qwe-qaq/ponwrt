@@ -31,6 +31,15 @@ that caused severe packet drops, NPU stalls, and throughput degradation
    and VLAN tags, causing silent hardware drops at the PPE egress. Add 16
    bytes headroom to WAN MTU0/MTU1 and PPE frame limit.
 
+Refreshed for the current 6.18.60 Airoha patch chain (925/930/
+931-net-airoha-add-opt-in-PPE-binding-diagnostics): airoha_ppe_foe_insert_entry()
+now has an explicit "goto l2_lookup" for native AN7581 L2B entries and an
+opt-in ppe_diag() call between the commit_done check and the l2_lookup label.
+The original hunk #4 context is gone, so the same guard is re-anchored after
+the diagnostic.  The explicit BRIDGE jump above keeps native L2B entries
+working unchanged.  Verified with patch --fuzz=0 against the post-diagnostics
+tree: all five airoha_ppe.c hunks apply with zero offset.
+
 Signed-off-by: Ziwei Wu <wuziwei518@gmail.com>
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
@@ -54,7 +63,7 @@ Signed-off-by: Ziwei Wu <wuziwei518@gmail.com>
  static int airoha_dev_open(struct net_device *netdev)
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -118,7 +118,7 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
+@@ -139,7 +139,7 @@
  		if (netif_running(netdev))
  			len = max_t(u32, len, netdev->mtu);
  	}
@@ -63,7 +72,7 @@ Signed-off-by: Ziwei Wu <wuziwei518@gmail.com>
  
  	ppe_id = !airoha_is_lan_gdm_dev(dev) && airoha_ppe_is_enabled(eth, 1);
  	index = port->id == AIROHA_GDM4_IDX ? 7 : port->id;
-@@ -640,8 +640,9 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
+@@ -765,8 +765,9 @@
  	int ppe_num_stats_entries;
  	u8 nbq;
  
@@ -75,29 +84,35 @@ Signed-off-by: Ziwei Wu <wuziwei518@gmail.com>
  		return;
  
  	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
-@@ -896,8 +897,9 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
- 		/* setting smac_id to 0xf instruct the hw to keep original
+@@ -1061,7 +1062,8 @@
  		 * source mac address
  		 */
--		hwe.ipv6.l2.src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID,
+ 		hwe.ipv6.l2.src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID,
 -						    0xf);
-+		hwe.ipv6.l2.src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID,
 +						    0xf) |
 +					 (hwe.ipv6.l2.src_mac_hi & AIROHA_FOE_MAC_PPPOE_ID);
  	} else {
  		memcpy(&hwe.bridge.l2, &e->data.bridge.l2,
  		       sizeof(hwe.bridge.l2));
-@@ -962,6 +964,9 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
- 	if (commit_done)
- 		goto unlock;
+@@ -1136,6 +1138,17 @@
  
-+	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
+ 	ppe_diag(ppe->eth, "no-l4-template hash=%u bucket=%u\n",
+ 		 hash, index);
++
++	/* A routed flow without an L4 template must not fall through to the
++	 * L2 subflow lookup: committing it as a bridge subflow overwrites
++	 * src_mac_hi (dropping the PPPoE session id) and redirects the flow
++	 * to the AN7581 NPU coprocessor, which stalls the pipeline.  Native
++	 * L2B entries reach l2_lookup through the explicit jump above.
++	 */
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) !=
++	    PPE_PKT_TYPE_BRIDGE)
 +		goto unlock;
 +
  l2_lookup:
  	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
  	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
-@@ -1335,8 +1340,10 @@ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+@@ -1575,8 +1588,10 @@
  
  	hwe = ppe->foe + hash * sizeof(*hwe);
  	if (airoha_is_7581(eth) &&
