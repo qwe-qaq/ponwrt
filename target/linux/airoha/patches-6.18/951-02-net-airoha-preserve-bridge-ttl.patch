@@ -6,16 +6,29 @@ bridge provenance supplied by nf_flowtable instead of decrementing TTL
 for all IP entries. Native L2 bridge templates also preserve hop limits.
 Routed entries keep their existing TTL decrement bit.
 
+Refreshed for the current 6.18.60 Airoha patch chain (925 PON metadata /
+932 bridge-fdb + rule-removal tracing / 933-937 FTTR 8021AD): the original
+hunk anchored at line 1444 in airoha_ppe_foe_flow_l2_entry_update(), but the
+target is now the TC flow-rule setup path around line 1700, where 932-trace
+added the "*stage = \"ports\"" marker between foe_entry_prepare() and the
+FLOW_DISSECTOR_KEY_PORTS check.  The same TTL-clearing semantics are
+re-anchored immediately after airoha_ppe_foe_entry_prepare() succeeds,
+before the ports stage starts.  rule->is_bridge is provided by 951-01.
+
+---
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -1444,6 +1444,10 @@
+@@ -1705,6 +1705,13 @@
  		return err;
  	}
  
-+	/* IPv4/IPv6 5-tuples can originate from a bridge flowtable too. */
++	/* IPv4/IPv6 5-tuples can originate from a bridge flowtable too.
++	 * airoha_ppe_foe_entry_prepare() sets the TTL-decrement bit for all
++	 * IP entries; a bridge fastpath must not consume a routing hop.
++	 */
 +	if (rule->is_bridge || offload_type == PPE_PKT_TYPE_BRIDGE)
 +		hwe.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
 +
+ 	*stage = "ports";
  	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
  		struct flow_match_ports ports;
- 
