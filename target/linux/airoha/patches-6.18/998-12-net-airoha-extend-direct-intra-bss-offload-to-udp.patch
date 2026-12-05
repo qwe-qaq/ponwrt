@@ -7,8 +7,14 @@ TCP capacity with a 256 UDP flow quota and age UDP bindings after 20s.
 Use the shared FOE UDP preparation and ownership/lifecycle machinery.
 Expose protocol, UDP quota rejections and candidate expiration in debugfs.
 
+Refreshed for the current 6.18.60 Airoha patch chain (931 binding
+diagnostics / 990-02 WED / 991 direct CPU programming / 998-04 FIN
+revalidation / 998-10 direct intra-BSS / 998-11 IPv6 extension).  The
+opening #include hunk previously needed fuzz 1 because earlier patches
+added headers at the top of airoha_ppe.c.  Both file sections are
+regenerated so every hunk applies with patch --fuzz=0.
+
 ---
-diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
 @@ -753,6 +753,9 @@
@@ -21,18 +27,17 @@ diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/air
  	bool intra_stopping;
  	u64 intra_observed;
  	u64 intra_installed;
-diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -13,6 +13,7 @@
- #include <linux/platform_device.h>
+@@ -14,6 +14,7 @@
+ #include <linux/moduleparam.h>
  #include <linux/rhashtable.h>
  #include <linux/tcp.h>
 +#include <linux/udp.h>
  #include <net/ip.h>
  #include <net/ipv6.h>
  #include <net/pkt_cls.h>
-@@ -1523,6 +1524,7 @@
+@@ -1716,6 +1717,7 @@
  #endif
  
  #define AIROHA_INTRA_LIMIT 1024
@@ -40,13 +45,13 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  #define AIROHA_INTRA_NO_SLOT 0xffff
  
  struct airoha_intra_key {
-@@ -1556,7 +1558,31 @@
+@@ -1749,8 +1751,32 @@
  	u32 ib1[2];
  	unsigned long last_jiffies;
  	unsigned long active_jiffies;
 +	unsigned long created_jiffies;
  };
-+
+ 
 +static bool airoha_intra_udp_port(u16 port)
 +{
 +	switch (port) {
@@ -69,10 +74,11 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 +		return true;
 +	}
 +}
- 
++
  static bool airoha_intra_ipv6_unicast(const struct in6_addr *addr)
  {
-@@ -1571,6 +1597,7 @@
+ 	return !ipv6_addr_any(addr) && !ipv6_addr_loopback(addr) &&
+@@ -1764,6 +1790,7 @@
  	struct iphdr ipbuf, *ip;
  	struct ipv6hdr ip6buf, *ip6;
  	struct tcphdr tcpbuf, *tcp;
@@ -80,7 +86,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	unsigned int offset, length, header;
  	u32 source = 0, dest = 0;
  	u16 sport, dport;
-@@ -1585,27 +1612,30 @@
+@@ -1778,27 +1805,30 @@
  		return false;
  	if (eth->h_proto == htons(ETH_P_IPV6)) {
  		ip6 = skb_header_pointer(skb, ETH_HLEN, sizeof(ip6buf), &ip6buf);
@@ -115,7 +121,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  		return false;
  	source = ntohl(ip->saddr);
  	dest = ntohl(ip->daddr);
-@@ -1621,14 +1651,27 @@
+@@ -1814,14 +1844,27 @@
  		return false;
  	length = ntohs(ip->tot_len);
  	offset = ETH_HLEN + sizeof(*ip);
@@ -145,7 +151,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	tcp = skb_header_pointer(skb, offset, sizeof(tcpbuf), &tcpbuf);
  	if (!tcp || tcp->doff < 5)
  		return false;
-@@ -1641,15 +1684,15 @@
+@@ -1834,15 +1877,15 @@
  	    dport == 67 || dport == 68 || dport == 5353 ||
  	    sport == 546 || sport == 547 || dport == 546 || dport == 547)
  		return false;
@@ -166,7 +172,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	packet->dir = dir;
  	return true;
  }
-@@ -1674,10 +1717,13 @@
+@@ -1867,10 +1910,13 @@
  			       unsigned int dir,
  			       const struct airoha_foe_entry *entry)
  {
@@ -181,7 +187,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  		       !memcmp(entry->ipv6.src_ip, flow->template[dir].ipv6.src_ip,
  			       sizeof(entry->ipv6.src_ip)) &&
  		       !memcmp(entry->ipv6.dest_ip, flow->template[dir].ipv6.dest_ip,
-@@ -1685,7 +1731,6 @@
+@@ -1878,7 +1924,6 @@
  		       entry->ipv6.ports == flow->template[dir].ipv6.ports;
  	return FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) ==
  		PPE_PKT_TYPE_IPV4_HNAPT &&
@@ -189,7 +195,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	       !memcmp(&entry->ipv4.orig_tuple,
  		       &flow->template[dir].ipv4.orig_tuple,
  		       sizeof(entry->ipv4.orig_tuple));
-@@ -1787,6 +1832,8 @@
+@@ -1980,6 +2025,8 @@
  		return false;
  	hlist_del(&flow->node);
  	ppe->intra_count--;
@@ -198,7 +204,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	kfree(flow);
  	return true;
  }
-@@ -1815,7 +1862,7 @@
+@@ -2008,7 +2055,7 @@
  	err = airoha_ppe_foe_entry_prepare(ppe->eth, entry, skb->dev,
  					   ipv6 ? PPE_PKT_TYPE_IPV6_ROUTE_5T :
  					   PPE_PKT_TYPE_IPV4_HNAPT, &data,
@@ -207,23 +213,23 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	if (err)
  		return err;
  	entry->ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
-@@ -1888,8 +1935,14 @@
+@@ -2081,8 +2128,14 @@
  		}
  		goto observe;
  	}
 -	if ((packet.flags & ~0xc0) != 0x02 || packet.len)
 +	if (packet.key.protocol == IPPROTO_TCP &&
 +	    ((packet.flags & ~0xc0) != 0x02 || packet.len))
- 		goto unlock;
++		goto unlock;
 +	if (packet.key.protocol == IPPROTO_UDP &&
 +	    ppe->intra_udp_count >= AIROHA_PPE_INTRA_MAX_UDP_FLOWS) {
 +		ppe->intra_udp_rejected_quota++;
-+		goto unlock;
+ 		goto unlock;
 +	}
  	if (ppe->intra_count >= AIROHA_INTRA_LIMIT) {
  		ppe->intra_rejected_full++;
  		goto unlock;
-@@ -1901,6 +1954,7 @@
+@@ -2094,6 +2147,7 @@
  	}
  	flow->key = packet.key;
  	flow->meta = normalized;
@@ -231,7 +237,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	flow->slot[0] = AIROHA_INTRA_NO_SLOT;
  	flow->slot[1] = AIROHA_INTRA_NO_SLOT;
  	if (airoha_intra_template(ppe, skb, flow, 0) ||
-@@ -1911,11 +1965,26 @@
+@@ -2104,11 +2158,26 @@
  	}
  	hlist_add_head(&flow->node, &ppe->intra_flows[bucket]);
  	ppe->intra_count++;
@@ -258,7 +264,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	flow->last_jiffies = jiffies;
  	airoha_intra_tcp_step(&flow->tcp, dir, packet.seq, packet.ack,
  			      packet.len, packet.flags);
-@@ -1970,6 +2039,8 @@
+@@ -2163,6 +2232,8 @@
  	lockdep_assert_held(&ppe_lock);
  	if (fin && slot->owner == AIROHA_PPE_SLOT_OWNER_INTRA) {
  		flow = slot->intra;
@@ -267,7 +273,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  		if (!airoha_intra_parse(skb, &packet) ||
  		    memcmp(&flow->key, &packet.key, sizeof(packet.key)) ||
  		    !ether_addr_equal(flow->meta.mac[0], packet.mac[0]) ||
-@@ -2058,6 +2129,15 @@
+@@ -2251,6 +2322,15 @@
  	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++) {
  		hlist_for_each_entry_safe(flow, next, &ppe->intra_flows[bucket], node) {
  			unsigned long active = flow->last_jiffies;
@@ -283,7 +289,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  
  			if (flow->tcp.state == AIROHA_INTRA_CLOSING)
  				airoha_intra_unbind(ppe, flow);
-@@ -2076,7 +2156,10 @@
+@@ -2269,7 +2349,10 @@
  				if (time_after(flow->active_jiffies, active))
  					active = flow->active_jiffies;
  			}
@@ -295,7 +301,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  				if (airoha_intra_free(ppe, flow))
  					ppe->intra_gc_expired++;
  			}
-@@ -2104,11 +2187,17 @@
+@@ -2297,11 +2380,17 @@
  		   ppe->intra_rejected_packet, ppe->intra_rejected_meta,
  		   ppe->intra_rejected_full, ppe->intra_rejected_slot);
  	seq_printf(seq, "hw_errors=%llu\n", ppe->intra_hw_errors);
@@ -313,7 +319,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  			if (flow->key.family == AF_INET6)
  				seq_printf(seq, "[%pI6c]:%u [%pI6c]:%u smac_id=%u/%u ",
  					   &flow->key.addr6[0], flow->key.port[0],
-@@ -3205,6 +3294,7 @@
+@@ -3592,6 +3681,7 @@
  		}
  	}
  	ppe->intra_count = 0;
