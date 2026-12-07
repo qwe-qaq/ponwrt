@@ -335,6 +335,7 @@ define Device/h3c_hm2004-du
 	 kmod-usb3 kmod-usb-ledtrig-usbport \
 	 kmod-phy-airoha-en8811h kmod-airoha-en7572 kmod-airoha-xpon \
 	 airoha-ponctl airoha-pond \
+	 airoha-en7581-mt7916-npu-firmware \
 	 kmod-mt7915e kmod-mt7916-firmware wpad-openssl \
 	 fitblk nand-utils ubi-utils $(AIROHA_USB_STORAGE_PACKAGES)
 endef
