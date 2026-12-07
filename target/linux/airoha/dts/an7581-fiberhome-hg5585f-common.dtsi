@@ -234,13 +234,7 @@
 	/delete-node/ spi@1fa10000;
 };
 
-&npu {
-	status = "okay";
-};
-
-&eth {
-	status = "okay";
-};
+#include "an7581-npu-mt7916-wlan.dtsi"
 
 &gdm1 {
 	nvmem-cells = <&fiberhome_base_mac 1>;
@@ -378,4 +372,9 @@
 	mediatek,u3p-dis-msk = <0x1>;
 	phys = <&usb1_phy PHY_TYPE_USB2>;
 	vusb33-supply = <&reg_usb_3p3v>;
+};
+
+&eth {
+	airoha,qdma-hfwd-desc = <4096>;
+	status = "okay";
 };
