@@ -5,7 +5,3 @@
 /memreserve/ 0x80000000 0x200000;
 
 #include "an7581-znxt-zn515xg-d.dtsi"
-
-&eth {
-	airoha,qdma-hfwd-desc = <4096>;
-};
