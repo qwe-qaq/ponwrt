@@ -1,0 +1,18 @@
+From: FTTR maintainers
+Subject: [PATCH] net: airoha: expose PPE flow stats capability in debugfs
+
+The FOE table exports zero-valued packet and byte fields even with flow
+statistics disabled in Kconfig. Report the configured capability separately
+so consumers can distinguish those placeholders from measured zeroes.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -197,6 +197,8 @@
+ 	 */
+ 	seq_printf(m, "npu_attached: %u\n",
+ 		   !!rcu_access_pointer(eth->npu));
++	seq_printf(m, "flow_stats_enabled: %u\n",
++		   IS_ENABLED(CONFIG_NET_AIROHA_FLOW_STATS));
+ 	seq_printf(m, "gdm2_fwd_cfg: %08x\n",
+ 		   airoha_fe_rr(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX)));
+ 	seq_printf(m, "fe_wan_port: %08x\n",

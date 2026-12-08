@@ -8,7 +8,7 @@ Routed entries keep their existing TTL decrement bit.
 
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -1444,6 +1444,10 @@
+@@ -2598,7 +2602,11 @@
  		return err;
  	}
  
@@ -16,6 +16,7 @@ Routed entries keep their existing TTL decrement bit.
 +	if (rule->is_bridge || offload_type == PPE_PKT_TYPE_BRIDGE)
 +		hwe.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
 +
+ 	*stage = "ports";
  	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
  		struct flow_match_ports ports;
  
