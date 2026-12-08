@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * H3C HM2004-DU, variant without the downstream FTTR port.
+ *
+ * Built as the second FIT configuration (DEVICE_DTS_EXTRA) and selected with
+ * `bootm $loadaddr#an7581-h3c-hm2004-du-nofttr`.
+ *
+ * The three FTTR-specific nodes (fmcs, &usb_pcs, NBQ1 ethernet-port@1) are
+ * not inherited from the common file at all, so this tree needs no overrides:
+ *
+ *   - no NBQ1 child under &gdm4, so airoha_alloc_gdm_port() never creates an
+ *     fttr0 netdev and never allocates NBQ1 queues.  port@0 still exists, so
+ *     the "no child node" fallback path is not taken either;
+ *   - &usb_pcs keeps the disabled status it has in an7581.dtsi, so the USB
+ *     HSGMII SerDes is never brought up;
+ *   - no fmcs node, so nothing describes a downlink FPGA that is not meant
+ *     to be used.
+ *
+ * This is a probe-time property, not a runtime switch: changing it needs a
+ * reboot.  Note that the FMCS FPGA and the downstream optical interface are
+ * initialised by the stock U-Boot (serdes_usb1=11, fttr_olt_sel=4) before
+ * Linux starts, and no "h3c,fmcs" driver exists in this tree, so this DTB
+ * cannot power the downstream laser off - it only removes the Linux-side
+ * data path.
+ */
+
+/dts-v1/;
+
+/memreserve/ 0x80000000 0x200000;
+
+#include "an7581-h3c-hm2004-du.dtsi"
+
+/ {
+	variant = "no-fttr";
+};
