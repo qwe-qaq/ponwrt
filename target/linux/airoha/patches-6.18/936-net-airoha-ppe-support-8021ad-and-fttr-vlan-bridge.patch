@@ -63,12 +63,19 @@ AN4475-G2 uses standard Linux 802.1ad (0x88a8) VLAN subinterfaces
  	}
  	dev_put(lower);
  	if (!in && !out)
-@@ -574,16 +585,19 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
- 	u32 pon_tag = 0;
- 	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
+@@ -610,23 +620,26 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+ 	struct net_device *slave_dev;
  	struct airoha_foe_mac_info_common *l2;
+ 	int wlan_etype = -EINVAL, dsa_port;
+ 	u32 pon_tag = 0;
 -	u8 smac_id = 0xf;
 +	u8 smac_id = 0xf, vpm = 0;
+ 
+ 	slave_dev = airoha_ppe_resolve_bridge_port(netdev, data);
+ 	if (slave_dev)
+ 		netdev = slave_dev;
+ 	dsa_port = airoha_get_dsa_port(&netdev);
  
  	memset(hwe, 0, sizeof(*hwe));
  	*egress_dev = NULL;

@@ -20,12 +20,12 @@ The mt76 caller remains opt-in and requires this callback.
 @@ -10,6 +10,8 @@
  #include <linux/of_platform.h>
  #include <linux/platform_device.h>
+ #include <linux/moduleparam.h>
  #include <linux/rhashtable.h>
 +#include <linux/tcp.h>
 +#include <net/ip.h>
  #include <net/ipv6.h>
  #include <net/pkt_cls.h>
- #include <net/route.h>
 @@ -1159,9 +1161,13 @@
  	return 0;
  }
@@ -41,8 +41,7 @@ The mt76 caller remains opt-in and requires this callback.
  {
  	struct airoha_flow_table_entry *e;
  	struct airoha_foe_bridge br = {};
-@@ -1179,6 +1185,8 @@
- 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+@@ -1354,6 +1360,8 @@
  	if (state == AIROHA_FOE_STATE_BIND)
  		goto unlock;
 +	if (fin_relearn && !airoha_ppe_fin_data_skb(skb, hwe))
@@ -50,6 +49,7 @@ The mt76 caller remains opt-in and requires this callback.
  
  	/* Native L2B uses its learned key, not an IPv4/L4 software hash bucket. */
  	if (airoha_is_7581(ppe->eth) &&
+ 	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) ==
 @@ -1189,6 +1197,8 @@
  	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
  	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
@@ -59,26 +59,26 @@ The mt76 caller remains opt-in and requires this callback.
  			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
  			if (state != AIROHA_FOE_STATE_BIND) {
  				e->hash = 0xffff;
-@@ -1197,6 +1207,9 @@
+@@ -1371,6 +1379,9 @@
  			continue;
  		}
  
 +		if (fin_relearn && ((hwe->ib1 ^ e->data.ib1) &
 +				    AIROHA_FOE_IB1_BIND_PACKET_TYPE))
 +			continue;
- 		if (!airoha_ppe_foe_compare_entry(e, hwe))
- 			continue;
- 
-@@ -1210,6 +1223,8 @@
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe)) {
+ 			ppe_diag(ppe->eth,
+ 				   "compare-miss hash=%u bucket=%u cookie=%lx\n",
+@@ -1388,6 +1396,8 @@
  
  	if (commit_done)
  		goto unlock;
 +	if (fin_relearn)
 +		goto unlock;
  
- 	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
- 		goto unlock;
-@@ -2110,8 +2125,80 @@
+ 	ppe_diag(ppe->eth, "no-l4-template hash=%u bucket=%u\n",
+ 		 hash, index);
+@@ -2395,8 +2411,80 @@
  	}
  }
  
@@ -161,10 +161,12 @@ The mt76 caller remains opt-in and requires this callback.
  {
  	struct airoha_ppe *ppe = dev->priv;
  	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
-@@ -2126,7 +2213,26 @@
+@@ -2411,9 +2429,28 @@
  		return;
  
  	ppe->foe_check_time[hash] = now;
+ 	ppe_diag(ppe->eth, "rx-check hash=%u wlan=%u dev=%s\n",
+ 		 hash, rx_wlan, skb->dev ? skb->dev->name : "none");
 -	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
 +	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan, fin_relearn);
 +}

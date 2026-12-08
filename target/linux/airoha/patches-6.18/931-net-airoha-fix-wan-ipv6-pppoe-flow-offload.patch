@@ -87,10 +87,12 @@ Signed-off-by: Ziwei Wu <wuziwei518@gmail.com>
  	} else {
  		memcpy(&hwe.bridge.l2, &e->data.bridge.l2,
  		       sizeof(hwe.bridge.l2));
-@@ -962,6 +964,9 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -962,8 +964,11 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
  	if (commit_done)
  		goto unlock;
  
+ 	ppe_diag(ppe->eth, "no-l4-template hash=%u bucket=%u\n",
+ 		 hash, index);
 +	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
 +		goto unlock;
 +

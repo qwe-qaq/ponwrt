@@ -58,7 +58,7 @@
 +
  	rcu_read_unlock();
  
- 	return err;
+ 	ppe_diag(eth, "commit hash=%u wlan=%u ib1=%08x sram=%u ret=%d\n",
 @@ -1618,8 +1621,6 @@ static int airoha_ppe_flush_sram_entries
  	int i;
  
@@ -347,22 +347,24 @@
  	rcu_assign_pointer(eth->npu, npu);
  	synchronize_rcu();
  
-@@ -1719,7 +1973,7 @@ int airoha_ppe_setup_tc_block_cb(struct
+@@ -2071,9 +2325,9 @@ int airoha_ppe_setup_tc_block_cb(struct
  
  	mutex_lock(&flow_offload_mutex);
  
--	if (!eth->npu)
-+	if (!eth->ppe->hw_initialized)
+-	if (!eth->npu) {
++	if (!ppe->hw_initialized) {
  		err = airoha_ppe_offload_setup(eth);
+ 		ppe_diag(eth, "init ret=%d\n", err);
+ 	}
  	if (!err)
  		err = airoha_ppe_flow_offload_cmd(eth, type_data);
-@@ -1954,16 +2208,27 @@ error_flow_table_destroy:
- 
- void airoha_ppe_deinit(struct airoha_eth *eth)
- {
-+	struct airoha_ppe *ppe = eth->ppe;
+@@ -2392,16 +2646,27 @@ error_flow_table_destroy:
  	struct airoha_npu *npu;
++	struct airoha_ppe *ppe = eth->ppe;
 +	bool was_initialized;
+ 
+ 	flow_indr_dev_unregister(airoha_ppe_indr_setup_cb, eth,
+ 				 airoha_ppe_indr_release);
  
  	mutex_lock(&flow_offload_mutex);
  
@@ -387,15 +389,16 @@
  	mutex_unlock(&flow_offload_mutex);
 --- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
-@@ -197,6 +197,8 @@ static int airoha_ppe_debugfs_config_sho
+@@ -216,7 +216,9 @@ static int airoha_ppe_debugfs_config_sho
  	 */
  	seq_printf(m, "npu_attached: %u\n",
  		   !!rcu_access_pointer(eth->npu));
 +	seq_printf(m, "ppe_initialized: %u\n",
 +		   READ_ONCE(ppe->hw_initialized));
+ 	seq_printf(m, "flow_stats_enabled: %u\n",
+ 		   IS_ENABLED(CONFIG_NET_AIROHA_FLOW_STATS));
  	seq_printf(m, "gdm2_fwd_cfg: %08x\n",
  		   airoha_fe_rr(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX)));
- 	seq_printf(m, "fe_wan_port: %08x\n",
 --- a/drivers/net/ethernet/airoha/airoha_regs.h
 +++ b/drivers/net/ethernet/airoha/airoha_regs.h
 @@ -257,15 +257,21 @@

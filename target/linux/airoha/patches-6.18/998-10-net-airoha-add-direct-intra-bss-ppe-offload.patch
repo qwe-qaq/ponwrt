@@ -174,13 +174,16 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  
  	return 0;
  }
-@@ -1182,8 +1218,11 @@
+@@ -1353,11 +1389,14 @@
  	if (!hwe)
  		goto unlock;
  
 +	if (fin_relearn && airoha_intra_check(ppe, skb, hash, true))
 +		goto unlock;
  	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+ 	ppe_diag(ppe->eth, "learn hash=%u state=%u type=%u ib1=%08x\n",
+ 		 hash, state, (u32)FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
+ 				      hwe->ib1), hwe->ib1);
 -	if (state == AIROHA_FOE_STATE_BIND)
 +	if (state == AIROHA_FOE_STATE_BIND &&
 +	    ppe->slots[hash].owner != AIROHA_PPE_SLOT_OWNER_INTRA)
@@ -195,10 +198,12 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  	}
  
  	if (commit_done)
-@@ -1226,8 +1266,10 @@
+@@ -1404,10 +1448,12 @@
  	if (fin_relearn)
  		goto unlock;
  
+ 	ppe_diag(ppe->eth, "no-l4-template hash=%u bucket=%u\n",
+ 		 hash, index);
 -	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
 +	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE) {
 +		airoha_intra_check(ppe, skb, hash, false);
@@ -946,14 +951,14 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
  
  	return 0;
  
-@@ -2387,7 +3094,20 @@
+@@ -2755,7 +3462,20 @@
  {
- 	struct airoha_ppe *ppe = eth->ppe;
  	struct airoha_npu *npu;
+ 	struct airoha_ppe *ppe = eth->ppe;
+ 	bool was_initialized;
 +	struct airoha_intra_flow *flow;
 +	struct hlist_node *next;
 +	unsigned int bucket;
- 	bool was_initialized;
 +
 +	spin_lock_bh(&ppe_lock);
 +	ppe->intra_stopping = true;
@@ -965,8 +970,8 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 +			airoha_intra_free(ppe, flow);
 +	spin_unlock_bh(&ppe_lock);
  
- 	mutex_lock(&flow_offload_mutex);
- 
+ 	flow_indr_dev_unregister(airoha_ppe_indr_setup_cb, eth,
+ 				 airoha_ppe_indr_release);
 @@ -2410,6 +3130,16 @@
  
  	mutex_unlock(&flow_offload_mutex);
