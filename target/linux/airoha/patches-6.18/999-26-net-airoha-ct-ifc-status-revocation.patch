@@ -1,0 +1,100 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: suppress revoked CT IFC readings before the next poll
+
+An FOE replacement revokes permission under the PPE lock but the last
+acknowledged rate and cached queue can survive until the next scheduler
+tick. Validate the two sampled automatic bindings independently while
+reading status. Track which counter completed a measurement so a newly
+assigned peer cannot stand in for a revoked measurement. Keep the other
+counter visible and preserve calibration.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3835,3 +3835,3 @@
+ 	u32 mask, gen, scan, missed, previous, preferred, overflow;
+-	u32 eligible, waiting, measured, maxwait, rotations;
++	u32 eligible, waiting, measured_mask, maxwait, rotations;
+ 	unsigned long until, slice;
+@@ -4496,3 +4496,3 @@
+ 		goto reject;
+-	p->missed = p->measured = 0;
++	p->missed = p->measured_mask = 0;
+ 	ifc_rank(p, ifc->direction, now);
+@@ -4551,3 +4551,3 @@
+ 		if (decision[i])
+-			p->measured++;
++			p->measured_mask |= BIT(i);
+ 	}
+@@ -4588,4 +4588,3 @@
+ 			goto next;
+-		if (decision[victim])
+-			p->measured--;
++		p->measured_mask &= ~BIT(victim);
+ 	}
+@@ -4607,3 +4606,3 @@
+ 		goto finish;
+-	p->missed = p->eligible = p->waiting = p->measured = p->previous = 0;
++	p->missed = p->eligible = p->waiting = p->measured_mask = p->previous = 0;
+ 	ifc->arming = true;
+@@ -4620,3 +4619,3 @@
+ 		ifc_stop(ifc);
+-	p->mask = p->waiting = p->eligible = p->measured = p->retry_ms = 0;
++	p->mask = p->waiting = p->eligible = p->measured_mask = p->retry_ms = 0;
+ 	p->persistent = false;
+@@ -4855,3 +4854,3 @@
+ 			ifc->pool->mask = ifc->pool->eligible = 0;
+-			ifc->pool->waiting = ifc->pool->measured = 0;
++			ifc->pool->waiting = ifc->pool->measured_mask = 0;
+ 		}
+@@ -4946,9 +4945,22 @@
++static bool ifc_status_valid(struct airoha_ifc *group)
++{
++	if (!group->automatic || !group->samples || ifc_observe_only(group))
++		return true;
++
++	return group->permit && ifc_current(group);
++}
++
+ static int ifc_status_show(struct seq_file *s, void *unused)
+ {
+ 	struct airoha_ifc *ifc = s->private;
+ 	u32 __iomem *box;
+ 	u32 ack = 0, kbps = 0, decision = 0;
++	bool valid, peer_valid;
+ 
+ 	mutex_lock(&flow_offload_mutex);
++	spin_lock_bh(&ppe_lock);
++	valid = ifc->active && ifc_status_valid(ifc);
++	peer_valid = ifc->active && ifc->count == 2 && ifc_status_valid(ifc + 1);
++	spin_unlock_bh(&ppe_lock);
+ 	box = ifc_box(ifc);
+-	if (!ifc_observe_only(ifc) && ifc->active && ifc->samples && box) {
++	if (!ifc_observe_only(ifc) && valid && ifc->samples && box) {
+@@ -4964,4 +4976,4 @@
+-		   ifc->direction, ifc->arming, ifc->migrated, ifc->rejected,
+-		   ifc->automatic && ifc->active ? ifc->pair[ifc->direction].qid : 0,
++		   ifc->direction, ifc->arming, valid && ifc->migrated, ifc->rejected,
++		   ifc->automatic && valid ? ifc->pair[ifc->direction].qid : 0,
+ 		   ifc->tcp, ifc->bounded);
+-	if (ifc->tcp && ifc->active && ifc->samples)
++	if (ifc->tcp && valid && ifc->samples)
+@@ -4972,6 +4984,8 @@
+ 		struct ifc_pool *p = ifc->pool;
++		u32 measured = (valid && (p->measured_mask & BIT(0))) +
++			       (peer_valid && (p->measured_mask & BIT(1)));
+ 
+ 		seq_printf(s, " persistent=%u retryms=%u", p->persistent, p->retry_ms);
+ 		seq_printf(s, " scheduler=%u eligible=%u waiting=%u measured=%u maxwait=%u rotations=%u overflow=%u",
+-			   p->mask, p->eligible, p->waiting, p->measured, p->maxwait, p->rotations, p->overflow);
++			   p->mask, p->eligible, p->waiting, measured, p->maxwait, p->rotations, p->overflow);
+ 	}
+@@ -4986,2 +5000,2 @@
+-		if (ifc->active && g->samples && box) {
++		if (peer_valid && g->samples && box) {
+ 			ack = readl(box + 17);
+@@ -4996,3 +5010,3 @@
+-			   g->migrated, g->seq, ack, kbps, decision,
+-			   ifc->active ? g->pair[g->direction].qid : 0);
++			   peer_valid && g->migrated, g->seq, ack, kbps, decision,
++			   peer_valid ? g->pair[g->direction].qid : 0);
+ 	}

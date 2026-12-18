@@ -1,0 +1,52 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: check directional pressure before TCP handoff
+
+Core 4 keeps a bulk decision for two low samples but releases Q1 once
+pressure clears. A restored Q3 row can therefore still carry a bulk
+decision. The host would switch to WRR3 and wait 25 ms for a rewrite
+that Core 4 correctly declined.
+
+Check the active SQM generation, meter state and directional WAN rate
+after the sample acknowledgment. Match Core 4's Q3 admission rule,
+including the game override. Leave Q1 retention and rewrite timeouts
+under sustained pressure unchanged.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4141,6 +4141,25 @@ static bool ifc_handoff_q3(struct airoha
+ 	return valid;
+ }
+ 
++static bool ifc_handoff_pressure(struct airoha_ifc *group)
++{
++	u32 __iomem *base = ifc_box(group - group->index);
++	u32 __iomem *cfg, *stats;
++	u32 cap, rate;
++
++	if (!base)
++		return false;
++	cfg = base - (IFC_BOX - 0x5e6010) / sizeof(u32);
++	stats = base - (IFC_BOX - 0x5e7000) / sizeof(u32);
++	if (!readl(cfg + 1) || !readl(stats) || readl(stats + 44) ||
++	    readl(stats + 1) != group->policy_gen)
++		return false;
++	cap = readl(cfg + (group->direction ? 3 : 2));
++	rate = readl(stats + (group->direction ? 15 : 16));
++	return cap && (readl(stats + 2) || rate >= cap - cap / 4) &&
++	       readl(cfg) == group->policy_gen;
++}
++
+ static void ifc_finish_tcp_handoff(struct airoha_ifc *g, u32 __iomem *box)
+ {
+ 	u32 bank, rate_kbps, backlog, max_drain_ms, idle_ticks = 0;
+@@ -4159,7 +4178,8 @@ static void ifc_finish_tcp_handoff(struc
+ 			return;
+ 		usleep_range(100, 200);
+ 	}
+-	if (readl(box + 19) != 2 || !ifc_handoff_q3(g, &pse_port, &ch))
++	if (readl(box + 19) != 2 || !ifc_handoff_pressure(g) ||
++	    !ifc_handoff_q3(g, &pse_port, &ch))
+ 		return;
+ 	if (!airoha_npu_sqm_resolve_handoff_chan(ppe, pse_port, ch, &bank, &rate_kbps)) {
+ 		ifc_grant_handoff(g, box);

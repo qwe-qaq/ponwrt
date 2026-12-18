@@ -1,0 +1,96 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: keep wired TCP FIN payload in the bound uplink queue
+
+The PPE sends TCP close packets through the CPU while the remaining
+payload may still be queued in hardware. On AN7581 the RX descriptor
+reports reason 0x0c for these packets. Restore the live uplink queue
+for IPv4 FIN data after checking the tuple, slot owner and generation.
+Respect explicit priority and DSCP while allowing ECN bits. Leave the
+packet headers and hardware binding untouched.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1125,7 +1125,9 @@
+ 				     PKT_HASH_TYPE_L4);
+ 
+ 		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+-		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
++		if (reason == AIROHA_RX_REASON_TCP_FLAGS && eth->ppe && airoha_is_7581(eth))
++			airoha_ppe_fin_queue(eth->ppe, q->skb, hash);
++		else if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+ 			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+ 					     false);
+ 		else if ((reason == PPE_CPU_REASON_UN_HIT ||
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -752,6 +752,7 @@
+ 
+ #define AIROHA_RXD4_PPE_CPU_REASON	GENMASK(20, 16)
+ #define AIROHA_RXD4_FOE_ENTRY		GENMASK(15, 0)
++#define AIROHA_RX_REASON_TCP_FLAGS	0x0c
+ 
+ enum airoha_ppe_slot_owner {
+ 	AIROHA_PPE_SLOT_OWNER_NONE,
+@@ -955,6 +956,7 @@
+ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
+ void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev);
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
++void airoha_ppe_fin_queue(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
+ bool airoha_ppe_check_skb_migrate(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3844,6 +3844,51 @@
+ 	return matched;
+ }
+ 
++void airoha_ppe_fin_queue(struct airoha_ppe *ppe, struct sk_buff *skb, u16 hash)
++{
++	struct airoha_flow_table_entry *flow;
++	struct airoha_foe_entry *entry, key;
++	struct airoha_ppe_slot *slot;
++	struct tcphdr buffer, *tcp;
++	struct iphdr header, *ip;
++	u32 index, state;
++	u8 ds;
++
++	if (skb->priority || skb->protocol != htons(ETH_P_IP) ||
++	    hash >= airoha_ppe_get_total_num_entries(ppe))
++		return;
++	ip = skb_header_pointer(skb, 0, sizeof(header), &header);
++	if (!ip || ip->version != 4 || ip->ihl < 5 || ip->protocol != IPPROTO_TCP ||
++	    ip_is_fragment(ip) || ntohs(ip->tot_len) > skb->len)
++		return;
++	tcp = skb_header_pointer(skb, ip->ihl * 4, sizeof(buffer), &buffer);
++	if (!tcp || !tcp->fin || !tcp->ack || tcp->rst || tcp->syn || tcp->doff < 5 ||
++	    ntohs(ip->tot_len) <= (ip->ihl + tcp->doff) * 4 ||
++	    !airoha_ppe_skb_l4_key(skb, false, &key, &ds) || (ds & INET_DSCP_MASK))
++		return;
++
++	index = airoha_ppe_foe_get_entry_hash(ppe, &key);
++	spin_lock_bh(&ppe_lock);
++	slot = &ppe->slots[hash];
++	if (slot->owner != AIROHA_PPE_SLOT_OWNER_NF)
++		goto out;
++	hlist_for_each_entry(flow, &ppe->foe_flow[index], list) {
++		if (flow->type != FLOW_TYPE_L4 || flow->hash != hash ||
++		    flow->slot_gen != slot->generation || !airoha_ppe_foe_compare_entry(flow, &key))
++			continue;
++		entry = airoha_ppe_foe_get_entry_locked(ppe, hash);
++		if (!entry || !airoha_ppe_foe_same_key(entry, &key) ||
++		    FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, entry->ipv4.ib2) != FE_PSE_PORT_GDM1)
++			break;
++		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1);
++		if (state == AIROHA_FOE_STATE_BIND || state == AIROHA_FOE_STATE_FIN)
++			skb->priority = FIELD_GET(AIROHA_FOE_QID, entry->ipv4.data);
++		break;
++	}
++out:
++	spin_unlock_bh(&ppe_lock);
++}
++
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan)
+ {

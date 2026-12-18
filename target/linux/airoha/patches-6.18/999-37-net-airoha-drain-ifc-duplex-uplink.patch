@@ -1,0 +1,273 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: drain IFC uplink TCP before releasing a duplex pair
+
+On CT, restoring a backlogged Q1 upload directly to Q3 lets new packets
+overtake the old queue. Holding Q3 alone also queues the download's TCP
+acknowledgements and can fill the queue before the upload drains.
+
+Publish the sample direction separately from rewrite permission. Ask
+Core 4 to move a measured small-packet peer to Q4 for this sample only.
+Confirm both live rows before holding Q3 and withdrawing the bulk grant.
+Release Q3 on observed Q1 idle, a drop, loss of ownership or the bounded
+deadline. Restore the original weight before disabling IFC. Skip the
+handoff on older firmware, unverified pairs or incompatible channels.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4435,6 +4435,51 @@
+ 	return total > free ? total - free : 0;
+ }
+ 
++int airoha_npu_sqm_gate_q3(struct airoha_ppe *ppe, u32 ch, u16 *weight, bool hold)
++{
++	struct airoha_qdma *qdma = &ppe->eth->qdma[0];
++	enum tx_sched_mode mode;
++	u16 actual, saved;
++	int err;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (ch >= 32 || !qdma->regs)
++		return -EINVAL;
++	if (hold) {
++		err = airoha_npu_sqm_chan_mode_get(ppe, 0, ch, &mode);
++		if (err || mode != TC_SCH_WRR6)
++			return -EINVAL;
++		err = airoha_qdma_get_tx_queue_weight_raw(qdma, ch, 3, &saved);
++		if (err || !saved)
++			return -EINVAL;
++		err = airoha_qdma_get_tx_queue_weight_raw(qdma, ch, 4, &actual);
++		if (err || !actual)
++			return -EINVAL;
++		*weight = saved;
++		return airoha_qdma_set_tx_queue_weight_raw(qdma, ch, 3, 0);
++	}
++	if (!*weight)
++		return -EINVAL;
++	err = airoha_qdma_write_tx_queue_weight_raw(qdma, ch, 3, *weight);
++	if (!err)
++		err = airoha_qdma_get_tx_queue_weight_raw(qdma, ch, 3, &actual);
++	if (err)
++		return err;
++	return actual == *weight ? 0 : -EIO;
++}
++
++bool airoha_npu_sqm_return_counts(struct airoha_ppe *ppe, u32 ch, u32 *sent, u32 *drops)
++{
++	struct airoha_qdma *qdma = &ppe->eth->qdma[0];
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (!qdma->regs || !ppe->sqm_cntr_armed[0] || ppe->sqm_cntr_chan[0] != ch)
++		return false;
++	*sent = airoha_qdma_rr(qdma, REG_CNTR_VAL(AIROHA_SQM_CNTR_TX_BASE + 1));
++	*drops = airoha_qdma_rr(qdma, REG_CNTR_VAL(AIROHA_SQM_CNTR_DROP_BASE + 3));
++	return true;
++}
++
+ static int airoha_npu_sqm_disable_meters(struct airoha_eth *eth)
+ {
+ 	struct airoha_npu_meter_lock __iomem *mlock;
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -986,6 +986,8 @@
+ bool airoha_npu_sqm_read_handoff_cntrs(struct airoha_ppe *ppe, u32 bank, u32 ch,
+ 				       u32 *q3_tx, u32 *q1_tx, u32 *q1_drop);
+ u32 airoha_npu_sqm_qdma_backlog(struct airoha_ppe *ppe, u32 bank);
++int airoha_npu_sqm_gate_q3(struct airoha_ppe *ppe, u32 ch, u16 *weight, bool hold);
++bool airoha_npu_sqm_return_counts(struct airoha_ppe *ppe, u32 ch, u32 *sent, u32 *drops);
+ 
+ #ifdef CONFIG_DEBUG_FS
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4045,6 +4045,7 @@
+ 	unsigned long expires;
+ 	u32 cfg, epoch, seq, samples, failures;
+ 	u32 handoff_ok, handoff_fail, handoff_abort, handoff_timeout, handoff_ms;
++	u32 drain_ok, drain_ms;
+ 	bool active, isolated, stopping;
+ };
+ 
+@@ -4224,7 +4225,7 @@
+ 
+ 	npu = rcu_dereference_protected(ifc->ppe->audit_npu,
+ 					lockdep_is_held(&flow_offload_mutex));
+-	if (!npu || !npu->binary_base || npu->binary_size < IFC_BOX + ifc->index * IFC_STRIDE + 80)
++	if (!npu || !npu->binary_base || npu->binary_size < IFC_BOX + ifc->index * IFC_STRIDE + 92)
+ 		return NULL;
+ 	box = npu->binary_base + IFC_BOX + ifc->index * IFC_STRIDE;
+ 	return readl(box + 16) == IFC_V3 ? box : NULL;
+@@ -4253,6 +4254,8 @@
+ 	wmb();
+ 	writel(ifc->bounded ? IFC_TCP : IFC_UDP, box + 1);
+ 	writel(epoch, box + 2);
++	writel(0, box + 20);
++	writel(epoch && ifc->automatic ? ifc->direction + 1 : 0, box + 22);
+ 	if (epoch && ifc->automatic) {
+ 		struct ifc_binding *b = &ifc->pair[ifc->direction];
+ 
+@@ -4468,6 +4471,134 @@
+ 	}
+ }
+ 
++static int ifc_return_queue(struct airoha_ifc *group, u32 channel)
++{
++	struct airoha_foe_entry *entry;
++	u32 data;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!ifc_current(group))
++		return -ESTALE;
++	entry = airoha_ppe_foe_get_entry_locked(group->ppe, group->pair[0].slot);
++	if (!entry || FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, entry->ipv4.ib2) != 1)
++		return -ESTALE;
++	data = entry->ipv4.data;
++	if (FIELD_GET(AIROHA_FOE_CHANNEL, data) != channel ||
++	    FIELD_GET(AIROHA_FOE_SHAPER_ID, data) != 127)
++		return -ESTALE;
++	return FIELD_GET(AIROHA_FOE_QID, data);
++}
++
++static bool ifc_return_ready(struct airoha_ifc *group, u32 __iomem *box, u32 decision)
++{
++	return box && group->automatic && group->bounded && group->tcp &&
++	       group->migrated && !group->direction && group->samples && group->seq &&
++	       readl(box) == group->seq && readl(box + 22) == 1 &&
++	       readl(box + 8) == (decision == 2) &&
++	       readl(box + 17) == group->seq && readl(box + 19) == decision &&
++	       (u32)ktime_to_ms(ktime_get()) - readl(box + 3) < 1000;
++}
++
++static void ifc_drain_uplink(struct airoha_ifc *head)
++{
++	struct airoha_ifc *bulk, *peer;
++	u32 __iomem *box, *other;
++	struct airoha_ppe *ppe = head->ppe;
++	u32 bank, rate, budget, backlog, previous, start_drop;
++	u8 pse, channel;
++	ktime_t start;
++	u16 weight = 0;
++	int queue, idle = 0;
++	bool valid;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (!head->active || head->direction || head->count != 2 ||
++	    (head->pool && head->pool->mask && head->pool->eligible != 2))
++		return;
++	bulk = head->pair[0].qid == 1 ? head : head + 1;
++	peer = head + !bulk->index;
++	box = ifc_box(bulk);
++	other = ifc_box(peer);
++	if (!ifc_return_ready(bulk, box, 2) || !ifc_return_ready(peer, other, 1) ||
++	    readl(other + 21) != peer->seq || !ifc_handoff_pressure(bulk) ||
++	    !ifc_handoff_q3(peer, &pse, &channel))
++		return;
++	if (pse != 1 || !airoha_npu_sqm_resolve_handoff_chan(ppe, 1, channel, &bank, &rate) ||
++	    bank || rate < 20000 ||
++	    !airoha_npu_sqm_return_counts(ppe, channel, &previous, &start_drop))
++		return;
++	backlog = airoha_npu_sqm_qdma_backlog(ppe, 0);
++	if (backlog < 3 || backlog > 120)
++		return;
++	budget = clamp_t(u32, backlog * 12500 / rate + 18, 12, 80);
++	if (!ifc_grant_handoff(peer, other))
++		return;
++	writel(peer->seq, other + 20);
++	start = ktime_get();
++	do {
++		usleep_range(300, 500);
++		spin_lock_bh(&ppe_lock);
++		queue = ifc_return_queue(peer, channel);
++		valid = peer->permit && bulk->permit && ifc_return_queue(bulk, channel) == 1;
++		spin_unlock_bh(&ppe_lock);
++		if (!valid || (queue != 3 && queue != 4))
++			goto clear;
++	} while (queue != 4 && ktime_ms_delta(ktime_get(), start) < 25);
++	if (queue != 4 || !ifc_handoff_pressure(bulk) || readl(other + 21) != peer->seq)
++		goto clear;
++	if (airoha_npu_sqm_gate_q3(ppe, channel, &weight, true)) {
++		bulk->handoff_fail++;
++		if (weight)
++			goto restore;
++		goto clear;
++	}
++	spin_lock_bh(&ppe_lock);
++	valid = peer->permit && bulk->permit && ifc_return_queue(peer, channel) == 4 &&
++		ifc_return_queue(bulk, channel) == 1;
++	if (valid) {
++		writel(0, bulk->permit);
++		bulk->permit = NULL;
++	}
++	spin_unlock_bh(&ppe_lock);
++	start = ktime_get();
++	while (valid && ktime_ms_delta(ktime_get(), start) < budget) {
++		u32 sent, drops;
++
++		usleep_range(900, 1100);
++		if (!airoha_npu_sqm_return_counts(ppe, channel, &sent, &drops) ||
++		    drops != start_drop || ifc_policy_gen(ifc_box(head)) != head->policy_gen) {
++			bulk->handoff_abort++;
++			break;
++		}
++		spin_lock_bh(&ppe_lock);
++		queue = ifc_return_queue(bulk, channel);
++		valid = peer->permit && ifc_return_queue(peer, channel) == 4 &&
++			(queue == 1 || queue == 3);
++		spin_unlock_bh(&ppe_lock);
++		idle = queue == 3 && sent == previous ? idle + 1 : 0;
++		if (idle >= 3)
++			break;
++		previous = sent;
++	}
++	if (valid && idle < 3 && ktime_ms_delta(ktime_get(), start) >= budget)
++		bulk->handoff_timeout++;
++restore:
++	if (airoha_npu_sqm_gate_q3(ppe, channel, &weight, false) &&
++	    airoha_npu_sqm_gate_q3(ppe, channel, &weight, false)) {
++		bulk->handoff_fail++;
++		airoha_npu_sqm_chan_mode_set(ppe, 0, channel, TC_SCH_WRR3);
++		head->isolated = true;
++		dev_warn_ratelimited(ppe->eth->dev,
++				     "failed to restore Q3 on channel %u\n", channel);
++	} else if (valid && idle >= 3) {
++		head->drain_ok++;
++		head->drain_ms = ktime_ms_delta(ktime_get(), start);
++	}
++clear:
++	writel(0, other + 20);
++	writel(0, other + 8);
++}
++
+ static int ifc_stop(struct airoha_ifc *ifc)
+ {
+ 	struct airoha_eth *eth = ifc->ppe->eth;
+@@ -4931,8 +5062,11 @@
+ 		}
+ 	}
+ 	p->retry_ms = 0;
+-	if (err == -ENODATA)
++	if (err == -ENODATA) {
++		if (p->shared && p->preferred && ifc->active)
++			ifc_drain_uplink(ifc);
+ 		goto rearm;
++	}
+ 	if (err)
+ 		goto reject;
+ 	p->missed = p->measured_mask = 0;
+@@ -5313,6 +5447,8 @@
+ 		 (ifc->active || ifc->arming))
+ 		err = persistent && !value ? 0 : -EBUSY;
+ 	else if (!value) {
++		if (ifc->active)
++			ifc_drain_uplink(ifc);
+ 		if (ifc->pool) {
+ 			ifc->pool->persistent = false;
+ 			ifc->pool->retry_ms = 0;
+@@ -5475,6 +5611,7 @@
+ 			   peer_valid && g->migrated, g->seq, ack, kbps, decision,
+ 			   peer_valid ? g->pair[g->direction].qid : 0);
+ 	}
++	seq_printf(s, " drainok=%u drainms=%u", ifc->drain_ok, ifc->drain_ms);
+ 	seq_printf(s, " handoffok=%u handofffail=%u handoffabort=%u handofftimeout=%u handoffms=%u\n",
+ 		   ifc->handoff_ok + ifc[1].handoff_ok,
+ 		   ifc->handoff_fail + ifc[1].handoff_fail,

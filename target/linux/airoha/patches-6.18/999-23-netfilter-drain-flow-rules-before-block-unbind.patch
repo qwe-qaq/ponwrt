@@ -1,0 +1,26 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] netfilter: drain device flows before detaching offload callbacks
+
+Deleting an nft flowtable unregisters the ingress hooks and unbinds the
+driver before nf_flow_table_free() issues its final destroy requests.
+With no callbacks left, the PPE keeps both the rules and the associated
+FOE bindings. A later flow can reuse the tuple addresses used as cookies.
+
+Complete pending work before running device cleanup so that the GC pass
+does not skip pending rules. Keep the block callbacks attached until
+the destroy work has finished, as for indirect device cleanup.
+
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1295,6 +1295,11 @@ int nf_flow_table_offload_setup(struct nf_flowtable *flowtable,
+ 	if (!nf_flowtable_hw_offload(flowtable))
+ 		return nf_flow_offload_xdp_setup(flowtable, dev, cmd);
+ 
++	if (cmd == FLOW_BLOCK_UNBIND) {
++		nf_flow_table_offload_flush(flowtable);
++		nf_flow_table_gc_cleanup(flowtable, dev);
++	}
++
+ 	if (dev->netdev_ops->ndo_setup_tc)
+ 		err = nf_flow_table_offload_cmd(&bo, flowtable, dev, cmd,
+ 						&extack);

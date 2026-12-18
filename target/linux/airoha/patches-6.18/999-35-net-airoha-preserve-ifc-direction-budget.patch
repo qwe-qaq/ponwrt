@@ -1,0 +1,35 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: preserve IFC time slices across pressure dips
+
+When both directions compete, a single sample below the threshold on
+the waiting side restarts the active direction's entire 15 second
+budget. Repeated dips can keep one side out of both meters indefinitely.
+
+Keep the existing deadline while the same direction remains selected.
+Reset sharing on idle or a forced change of direction. Start the next
+slice at the actual switch so an expired deadline cannot trigger a
+series of immediate switches after a long single-direction interval.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4412,8 +4412,9 @@ static int ifc_candidates(struct airoha_
+ 	p->scan = seq;
+ 	/* Charge migration and retries to the same directional budget. */
+ 	if (pressure != 3) {
+-		p->shared = false;
++		if (!(pressure & BIT(p->preferred)))
++			p->shared = false;
+ 		if (!pressure)
+ 			return -ENODATA;
+ 		p->preferred = !(pressure & 1);
+ 	} else if (!p->shared) {
+@@ -4422,7 +4423,7 @@ static int ifc_candidates(struct airoha_
+ 		p->slice = jiffies + 15 * HZ;
+ 	} else if (time_after_eq(jiffies, p->slice)) {
+ 		p->preferred ^= 1;
+-		p->slice += 15 * HZ;
++		p->slice = jiffies + 15 * HZ;
+ 	}
+ 	if (ifc->direction != p->preferred) {
+ 		if (ifc->active)

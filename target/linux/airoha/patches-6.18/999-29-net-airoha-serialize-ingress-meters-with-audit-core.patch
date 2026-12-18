@@ -1,0 +1,141 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: serialize ingress meter access with the audit core
+
+CPU-initialized PPE keeps the NPU reference on the audit path. Use that
+reference when eth->npu is absent. Both references remain stable under
+flow_offload_mutex, so the sleepable QDMA polls need no RCU read section.
+
+Withdraw the ARM request on contention timeout. Abort RX programming and
+SQM reset before touching shared registers in that case. Return the first
+failed reset command and keep channel state available for a retry.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4128,42 +4128,42 @@ airoha_qdma_meter_npu_lock(struct airoha_eth *eth)
+ 	struct airoha_npu *npu;
+ 	int i;
+ 
+-	rcu_read_lock();
+-	npu = rcu_dereference(eth->npu);
+-	if (!npu || !npu->binary_base || !npu->aux_mask ||
+-	    npu->binary_size < AIROHA_NPU_SQM_METER_LOCK_OFFSET + sizeof(*lock)) {
+-		rcu_read_unlock();
++	lockdep_assert_held(&flow_offload_mutex);
++	npu = rcu_dereference_protected(eth->npu,
++					lockdep_is_held(&flow_offload_mutex));
++	if (!npu && eth->ppe)
++		npu = rcu_dereference_protected(eth->ppe->audit_npu,
++						lockdep_is_held(&flow_offload_mutex));
++	if (!npu || !npu->binary_base || !(npu->aux_mask & BIT(4)) ||
++	    npu->binary_size < AIROHA_NPU_SQM_METER_LOCK_OFFSET + sizeof(*lock))
+ 		return NULL;
+-	}
+ 
+ 	lock = npu->binary_base + AIROHA_NPU_SQM_METER_LOCK_OFFSET;
+-	if (!readl(&lock->npu_active)) {
+-		rcu_read_unlock();
++	if (!readl(&lock->npu_active))
+ 		return NULL;
+-	}
+ 
+ 	writel(1, &lock->arm_want);
+ 	writel(1, &lock->turn);
+ 	mb();
+ 
+ 	for (i = 0; i < 500; i++) {
+ 		if (!readl(&lock->npu_want) || readl(&lock->turn) != 1 ||
+ 		    !readl(&lock->npu_active))
+-			break;
++			return lock;
+ 		udelay(1);
+ 	}
+ 
+-	return lock;
++	writel(0, &lock->arm_want);
++	return ERR_PTR(-ETIMEDOUT);
+ }
+ 
+ static void airoha_qdma_meter_npu_unlock(struct airoha_npu_meter_lock __iomem *lock)
+ {
+ 	if (!lock)
+ 		return;
+ 
+ 	wmb();
+ 	writel(0, &lock->arm_want);
+-	rcu_read_unlock();
+ }
+ 
+ static int airoha_qdma_set_rx_meter(struct airoha_gdm_dev *dev,
+@@ -4176,6 +4176,10 @@ static int airoha_qdma_set_rx_meter(struct airoha_gdm_dev *dev,
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 	mlock = airoha_qdma_meter_npu_lock(dev->eth);
++	if (IS_ERR(mlock)) {
++		mutex_unlock(&flow_offload_mutex);
++		return PTR_ERR(mlock);
++	}
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 		if (!qdma->q_rx[i].ndesc)
+ 			continue;
+@@ -4250,28 +4254,32 @@
+-static void airoha_npu_sqm_disable_meters(struct airoha_eth *eth)
++static int airoha_npu_sqm_disable_meters(struct airoha_eth *eth)
+ {
+ 	struct airoha_npu_meter_lock __iomem *mlock;
+-	int bank, id;
++	int bank, id, err = 0;
+ 
+ 	mlock = airoha_qdma_meter_npu_lock(eth);
++	if (IS_ERR(mlock))
++		return PTR_ERR(mlock);
+ 	for (bank = 0; bank < AIROHA_MAX_NUM_QDMA; bank++) {
+ 		struct airoha_qdma *qdma = &eth->qdma[bank];
+ 
+ 		if (!qdma->regs)
+ 			continue;
+ 		for (id = AIROHA_SQM_METER_START; id <= AIROHA_SQM_METER_END; id++) {
++			enum trtcm_param_type param;
++
+ 			airoha_qdma_wr(qdma, REG_TRTCM_DATA_HIGH(REG_INGRESS_TRTCM_CFG), 0);
+-			airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
+-						 TRTCM_MISC_MODE, 0);
+-			airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
+-						 TRTCM_TOKEN_RATE_MODE, 0);
+-			airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
+-						 TRTCM_BUCKETSIZE_SHIFT_MODE, 0);
+-			airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
+-						 TRTCM_BUCKET_COUNTER_MODE, 0);
++			for (param = TRTCM_MISC_MODE; param <= TRTCM_BUCKET_COUNTER_MODE; param++) {
++				err = airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
++							       param, 0);
++				if (err)
++					goto out;
++			}
+ 		}
+ 	}
++out:
+ 	airoha_qdma_meter_npu_unlock(mlock);
++	return err;
+ }
+ 
+ static int airoha_npu_sqm_set_wred(struct airoha_ppe *ppe, u32 bank,
+ 				   bool en, bool restore)
+@@ -4358,6 +4366,9 @@ int airoha_npu_sqm_qos_write(struct airoha_ppe *ppe, const char *buf)
+ 	if (!strcmp(cmd, "reset")) {
+ 		static const u16 zero_w[AIROHA_NUM_QOS_QUEUES] = {};
+ 
++		err = airoha_npu_sqm_disable_meters(eth);
++		if (err)
++			goto out;
+ 		for (bank = 0; bank < AIROHA_MAX_NUM_QDMA; bank++) {
+ 			struct airoha_qdma *qdma = &eth->qdma[bank];
+ 
+@@ -4383,7 +4394,6 @@ int airoha_npu_sqm_qos_write(struct airoha_ppe *ppe, const char *buf)
+ 				ppe->sqm_wred_saved[bank] = false;
+ 			}
+ 		}
+-		airoha_npu_sqm_disable_meters(eth);
+ 	} else if (!strcmp(cmd, "wred")) {
+ 		if (sscanf(buf, "%*s %u %u", &bank, &en) != 2) {
+ 			err = -EINVAL;

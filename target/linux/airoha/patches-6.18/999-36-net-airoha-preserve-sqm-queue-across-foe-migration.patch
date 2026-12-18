@@ -1,0 +1,665 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: preserve SQM queues across FOE migration
+
+IFC changes the hardware hash while packets are still queued on the
+old channel. Carry the verified live channel, queue and shaper into
+the replacement binding without changing the teardown template.
+Requalify a moved Q1 flow even when it keeps its demotion.
+
+During IFC transitions, handle wired misses and unbound hits for
+existing L4 bindings before the learning threshold. When the first
+packet has no usable hardware key, match its five-tuple against the
+live binding and borrow its queue without retiring the old slot.
+Give matching packets already in the RX ring the same priority.
+Leave new flows on the normal DPI
+and rate path. Cache the WAN remap for CPU TX and refresh it after
+userspace publishes the SQM configuration following channel setup.
+
+Keep a nonzero RX priority when the IPv4 flow has no explicit priority.
+Deliver verified migration packets directly from NAPI so GRO does not
+hold them behind subsequent hardware hits, including on queue zero.
+---
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 9de3467..1370d00 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -996,7 +996,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 		u32 hash, reason, msg0, msg1, desc_ctrl;
+ 		struct airoha_gdm_dev *dev = NULL;
+ 		struct net_device *netdev;
+-		bool pon_control;
++		bool pon_control, bypass_gro = false;
+ 		int data_len, len;
+ 		struct page *page;
+ 
+@@ -1128,6 +1128,11 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+ 			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+ 					     false);
++		else if ((reason == PPE_CPU_REASON_UN_HIT ||
++			  reason == PPE_CPU_REASON_HIT_UNBIND) && eth->ppe &&
++			 time_before(jiffies, READ_ONCE(eth->ppe->ifc_migrate_until)))
++			bypass_gro = airoha_ppe_check_skb_migrate(&eth->ppe->dev, q->skb,
++								  hash, false);
+ 
+ 		done++;
+ 		if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
+@@ -1137,7 +1142,10 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 			atomic64_inc(&dev->pon_stats.rx_packets_delivered);
+ 			atomic64_inc(&dev->pon_stats.rx_channel_packets[channel]);
+ 		}
+-		napi_gro_receive(&q->napi, q->skb);
++		if (bypass_gro)
++			netif_receive_skb(q->skb);
++		else
++			napi_gro_receive(&q->napi, q->skb);
+ 		q->skb = NULL;
+ 		continue;
+ free_frag:
+@@ -3117,8 +3125,15 @@ static u16 airoha_dev_select_queue(struct net_device *netdev,
+ 	 */
+ 	channel = netdev_uses_dsa(netdev) ? skb_get_queue_mapping(skb) : port->id;
+ 	channel = channel % AIROHA_NUM_QOS_CHANNELS;
+-	queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
+-	queue = channel * AIROHA_NUM_QOS_QUEUES + queue;
++	if (dev->eth->ppe) {
++		struct airoha_ppe *ppe = dev->eth->ppe;
++		u8 ov = READ_ONCE(ppe->sqm_wan_chan_override);
++
++		if (ov && airoha_get_fe_port(dev) == READ_ONCE(ppe->sqm_wan_pse_port) &&
++		    channel == READ_ONCE(ppe->sqm_wan_chan_orig))
++			channel = ov - 1;
++	}
++	queue = channel * AIROHA_NUM_QOS_QUEUES + skb->priority % AIROHA_NUM_QOS_QUEUES;
+ 
+ 	return queue < netdev->num_tx_queues ? queue : 0;
+ }
+@@ -4639,11 +4654,14 @@ int airoha_npu_sqm_qos_write(struct airoha_ppe *ppe, const char *buf)
+ 		ppe->sqm_chan_mode[bank][ch] = mode;
+ 		if (rate_kbps || mode != TC_SCH_SP)
+ 			airoha_npu_sqm_cntr_arm(ppe, qdma, bank, ch);
++		mod_delayed_work(system_wq, &ppe->sqm_sync, msecs_to_jiffies(20));
+ 	} else {
+ 		err = -EINVAL;
+ 	}
+ 
+ out:
++	if (!err)
++		airoha_ppe_sync_sqm_wan_chan(ppe);
+ 	mutex_unlock(&flow_offload_mutex);
+ 	return err;
+ }
+@@ -4654,6 +4672,7 @@ void airoha_npu_sqm_qos_show(struct seq_file *m, struct airoha_ppe *ppe)
+ 	int i, j, q;
+ 	u32 bank, ch;
+ 
++	seq_printf(m, "wan_chan_override=%u\n", READ_ONCE(ppe->sqm_wan_chan_override));
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+ 		struct airoha_gdm_port *port = eth->ports[i];
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index eb36987..66395e0 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -519,6 +519,8 @@ struct airoha_foe_entry {
+ 
+ static_assert(offsetof(struct airoha_foe_entry, l2b.src_mac_hi) == 16);
+ static_assert(offsetof(struct airoha_foe_entry, l2b.data) == 40);
++static_assert(offsetof(struct airoha_foe_entry, ipv4.data) == 40);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.data) == 40);
+ static_assert(offsetof(struct airoha_foe_entry, l2b.ib2) == 44);
+ static_assert(offsetof(struct airoha_foe_entry, l2b.vlan1) == 48);
+ static_assert(sizeof(struct airoha_foe_entry) == PPE_ENTRY_SIZE);
+@@ -805,6 +807,11 @@ struct airoha_ppe {
+ 	struct dentry *debugfs_dir;
+ 	bool hw_initialized;
+ 	bool preserve_ecn;
++	u8 sqm_wan_pse_port;
++	u8 sqm_wan_chan_orig;
++	u8 sqm_wan_chan_override;
++	unsigned long ifc_migrate_until;
++	struct delayed_work sqm_sync;
+ 
+ 	u32 audit_dpi_mode;
+ 	u32 audit_dpi_epoch;
+@@ -950,6 +957,9 @@ void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev);
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
++bool airoha_ppe_check_skb_migrate(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++				  u16 hash, bool rx_wlan);
++void airoha_ppe_sync_sqm_wan_chan(struct airoha_ppe *ppe);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+ int airoha_ppe_setup_tc_wed(struct airoha_eth *eth, struct net_device *dev,
+ 			    enum tc_setup_type type, void *type_data);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index b8014ed..0567c85 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1411,13 +1411,13 @@ bool airoha_ppe_foe_snapshot(struct airoha_ppe *ppe, u32 hash,
+ 	return !!hwe;
+ }
+ 
+-static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
+-					 struct airoha_foe_entry *hwe)
++static bool airoha_ppe_foe_same_key(const struct airoha_foe_entry *entry,
++				    const struct airoha_foe_entry *hwe)
+ {
+-	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
++	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
+ 	int len;
+ 
+-	if ((hwe->ib1 ^ e->data.ib1) &
++	if ((hwe->ib1 ^ entry->ib1) &
+ 	    (AIROHA_FOE_IB1_BIND_UDP | AIROHA_FOE_IB1_BIND_PACKET_TYPE))
+ 		return false;
+ 
+@@ -1426,7 +1426,13 @@ static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
+ 	else
+ 		len = offsetof(struct airoha_foe_entry, ipv4.ib2);
+ 
+-	return !memcmp(&e->data.d, &hwe->d, len - sizeof(hwe->ib1));
++	return !memcmp(&entry->d, &hwe->d, len - sizeof(hwe->ib1));
++}
++
++static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
++					 struct airoha_foe_entry *hwe)
++{
++	return airoha_ppe_foe_same_key(&e->data, hwe);
+ }
+ 
+ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+@@ -1516,12 +1522,22 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 	return err;
+ }
+ 
++static u32 *airoha_ppe_l4_data(struct airoha_foe_entry *entry)
++{
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) ==
++	    PPE_PKT_TYPE_IPV6_ROUTE_5T)
++		return &entry->ipv6.data;
++
++	return &entry->ipv4.data;
++}
++
+ /* IFC can move one direction to a different hardware bucket. Retire
+  * only our previous binding, keeping the software flow for relearning.
+  */
+ static int airoha_ppe_retire_binding(struct airoha_ppe *ppe,
+ 				     struct airoha_flow_table_entry *e,
+-				     bool *sampled)
++				     bool *sampled, u32 *saved_data,
++				     bool *has_data, bool migrate_only)
+ {
+ 	struct airoha_ppe_slot *slot = &ppe->slots[e->hash];
+ 	struct airoha_foe_entry *old, invalid;
+@@ -1538,18 +1554,24 @@ static int airoha_ppe_retire_binding(struct airoha_ppe *ppe,
+ 	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, old->ib1) ==
+ 	    AIROHA_FOE_STATE_BIND && airoha_ppe_foe_compare_entry(e, old)) {
+ 		invalid = *old;
++		*saved_data = *airoha_ppe_l4_data(old);
++		*has_data = true;
+ 		*sampled = e->dpi_epoch == ppe->audit_dpi_epoch &&
+-			   !(invalid.ipv4.data & AIROHA_FOE_DPI);
++			   !(*saved_data & AIROHA_FOE_DPI);
+ 		invalid.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		err = airoha_ppe_foe_write_entry(ppe, &invalid, e->hash,
+ 						 false, false);
+ 		if (err)
+ 			return err;
++	} else if (migrate_only) {
++		return -ESTALE;
+ 	}
+ 	ifc_revoke_slot(ppe, e->hash);
+ 	slot->owner = AIROHA_PPE_SLOT_OWNER_NONE;
+ 	slot->generation++;
+ detach:
++	if (migrate_only && !*has_data)
++		return -ESTALE;
+ 	e->hash = 0xffff;
+ 	return 0;
+ }
+@@ -1754,71 +1776,94 @@ static bool airoha_ppe_fin_data_skb(struct sk_buff *skb,
+  * already pulled the MAC header, whereas mt76 passes a complete frame.
+  * IB2 is constant for the binding. Never latch ECN from a single packet.
+  */
+-static u32 *airoha_ppe_bind_dscp(struct sk_buff *skb, struct airoha_foe_entry *entry,
+-				 bool rx_wlan, u8 *ds)
++static bool airoha_ppe_skb_l4_key(struct sk_buff *skb, bool rx_wlan,
++				  struct airoha_foe_entry *key, u8 *ds)
+ {
+ 	unsigned int off = rx_wlan ? ETH_HLEN : 0;
+-	u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
+-	u8 proto = entry->ib1 & AIROHA_FOE_IB1_BIND_UDP ? IPPROTO_UDP : IPPROTO_TCP;
+ 	__be16 ports[2];
+-	u16 sport, dport;
+-	u32 *ib2;
++	u16 *sport, *dport;
++	u8 proto, first;
+ 
+-	if (type == PPE_PKT_TYPE_IPV4_HNAPT) {
++	memset(key, 0, sizeof(*key));
++	if (skb_copy_bits(skb, off, &first, sizeof(first)))
++		return false;
++
++	if (first >> 4 == 4) {
+ 		struct iphdr buf, *ip;
+ 
+ 		ip = skb_header_pointer(skb, off, sizeof(buf), &buf);
+-		if (!ip || ip->version != 4 || ip->ihl < 5 || ip_is_fragment(ip) ||
+-		    ip->protocol != proto ||
+-		    ntohl(ip->saddr) != entry->ipv4.orig_tuple.src_ip ||
+-		    ntohl(ip->daddr) != entry->ipv4.orig_tuple.dest_ip)
+-			return NULL;
++		if (!ip || ip->version != 4 || ip->ihl < 5 || ip_is_fragment(ip))
++			return false;
++		proto = ip->protocol;
++		key->ib1 = FIELD_PREP(AIROHA_FOE_IB1_BIND_PACKET_TYPE, PPE_PKT_TYPE_IPV4_HNAPT);
++		key->ipv4.orig_tuple.src_ip = ntohl(ip->saddr);
++		key->ipv4.orig_tuple.dest_ip = ntohl(ip->daddr);
++		sport = &key->ipv4.orig_tuple.src_port;
++		dport = &key->ipv4.orig_tuple.dest_port;
+ 		off += ip->ihl * 4;
+-		sport = entry->ipv4.orig_tuple.src_port;
+-		dport = entry->ipv4.orig_tuple.dest_port;
+-		ib2 = &entry->ipv4.ib2;
+ 		*ds = ip->tos;
+-	} else if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
++	} else if (first >> 4 == 6) {
+ 		struct ipv6hdr buf, *ip;
+-		int i;
+ 
+ 		ip = skb_header_pointer(skb, off, sizeof(buf), &buf);
+-		if (!ip || ip->version != 6 || ip->nexthdr != proto)
+-			return NULL;
+-		for (i = 0; i < 4; i++)
+-			if (ntohl(ip->saddr.s6_addr32[i]) != entry->ipv6.src_ip[i] ||
+-			    ntohl(ip->daddr.s6_addr32[i]) != entry->ipv6.dest_ip[i])
+-				return NULL;
++		if (!ip || ip->version != 6)
++			return false;
++		proto = ip->nexthdr;
++		key->ib1 = FIELD_PREP(AIROHA_FOE_IB1_BIND_PACKET_TYPE, PPE_PKT_TYPE_IPV6_ROUTE_5T);
++		ipv6_addr_be32_to_cpu(key->ipv6.src_ip, ip->saddr.s6_addr32);
++		ipv6_addr_be32_to_cpu(key->ipv6.dest_ip, ip->daddr.s6_addr32);
++		sport = &key->ipv6.src_port;
++		dport = &key->ipv6.dest_port;
+ 		off += sizeof(*ip);
+-		sport = entry->ipv6.src_port;
+-		dport = entry->ipv6.dest_port;
+-		ib2 = &entry->ipv6.ib2;
+ 		*ds = ipv6_get_dsfield(ip);
+ 	} else {
+-		return NULL;
++		return false;
+ 	}
+ 
+-	if (skb_copy_bits(skb, off, ports, sizeof(ports)) ||
+-	    ntohs(ports[0]) != sport || ntohs(ports[1]) != dport)
++	if (proto == IPPROTO_UDP)
++		key->ib1 |= AIROHA_FOE_IB1_BIND_UDP;
++	else if (proto != IPPROTO_TCP)
++		return false;
++	if (skb_copy_bits(skb, off, ports, sizeof(ports)))
++		return false;
++	*sport = ntohs(ports[0]);
++	*dport = ntohs(ports[1]);
++
++	return true;
++}
++
++static u32 *airoha_ppe_bind_dscp(struct sk_buff *skb, struct airoha_foe_entry *entry,
++				 bool rx_wlan, u8 *ds)
++{
++	struct airoha_foe_entry key;
++
++	if (!airoha_ppe_skb_l4_key(skb, rx_wlan, &key, ds) ||
++	    !airoha_ppe_foe_same_key(entry, &key))
+ 		return NULL;
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, key.ib1) == PPE_PKT_TYPE_IPV6_ROUTE_5T)
++		return &entry->ipv6.ib2;
+ 
+-	return ib2;
++	return &entry->ipv4.ib2;
+ }
+ 
+-static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
++static bool airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+ 					u32 hash, bool rx_wlan,
+-					bool fin_relearn)
++					bool fin_relearn, bool migrate_only)
+ {
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_foe_bridge br = {};
+ 	struct airoha_foe_entry *hwe;
+ 	bool commit_done = false;
++	bool migrated = false;
+ 	struct hlist_node *n;
+ 	u32 index, state;
++	u8 ds;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
++	if (migrate_only && ppe->slots[hash].owner == AIROHA_PPE_SLOT_OWNER_INTRA)
++		goto unlock;
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe)
+ 		goto unlock;
+@@ -1826,6 +1871,23 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 	if (fin_relearn && airoha_intra_check(ppe, skb, hash, true))
+ 		goto unlock;
+ 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
++	if (migrate_only) {
++		u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++
++		if (type != PPE_PKT_TYPE_IPV4_HNAPT && type != PPE_PKT_TYPE_IPV6_ROUTE_5T)
++			goto unlock;
++		if (state == AIROHA_FOE_STATE_BIND &&
++		    ppe->slots[hash].owner == AIROHA_PPE_SLOT_OWNER_NF &&
++		    airoha_ppe_bind_dscp(skb, hwe, rx_wlan, &ds)) {
++			if (READ_ONCE(ppe->preserve_ecn) && (ds & INET_ECN_MASK))
++				goto unlock;
++			if (!skb->priority)
++				skb->priority = FIELD_GET(AIROHA_FOE_QID, *airoha_ppe_l4_data(hwe));
++			migrated = true;
++		}
++		if (state != AIROHA_FOE_STATE_UNBIND && state != AIROHA_FOE_STATE_INVALID)
++			goto unlock;
++	}
+ 	if (state == AIROHA_FOE_STATE_BIND &&
+ 	    ppe->slots[hash].owner != AIROHA_PPE_SLOT_OWNER_INTRA)
+ 		goto unlock;
+@@ -1840,10 +1902,15 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
++		struct airoha_foe_entry commit;
+ 		bool sampled = false, verify_l2 = false;
++		bool has_data = false;
++		u32 saved_data = 0;
+ 		u32 *ib2 = NULL;
+-		u8 ds;
+ 
++		if (migrate_only && (e->type != FLOW_TYPE_L4 || e->hash == 0xffff ||
++				     e->hash == hash))
++			continue;
+ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+ 			if (fin_relearn)
+ 				continue;
+@@ -1863,6 +1930,8 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 
+ 		if (airoha_is_7581(ppe->eth)) {
+ 			ib2 = airoha_ppe_bind_dscp(skb, &e->data, rx_wlan, &ds);
++			if (migrate_only && !ib2)
++				continue;
+ 			if (ib2 && READ_ONCE(ppe->preserve_ecn) &&
+ 			    (ds & INET_ECN_MASK) != INET_ECN_NOT_ECT)
+ 				goto unlock;
+@@ -1876,7 +1945,8 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 			verify_l2 = type == PPE_PKT_TYPE_IPV4_HNAPT;
+ 			if ((type == PPE_PKT_TYPE_IPV4_HNAPT ||
+ 			     type == PPE_PKT_TYPE_IPV6_ROUTE_5T) &&
+-			    airoha_ppe_retire_binding(ppe, e, &sampled))
++			    airoha_ppe_retire_binding(ppe, e, &sampled, &saved_data,
++						      &has_data, migrate_only))
+ 				goto unlock;
+ 		}
+ 
+@@ -1886,11 +1956,18 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 		if (ib2)
+ 			*ib2 = (*ib2 & ~AIROHA_FOE_IB2_DSCP) |
+ 			       FIELD_PREP(AIROHA_FOE_IB2_DSCP, ds & INET_DSCP_MASK);
++		commit = e->data;
++		if (has_data) {
++			u32 mask = AIROHA_FOE_CHANNEL | AIROHA_FOE_QID | AIROHA_FOE_SHAPER_ID;
++			u32 *data = airoha_ppe_l4_data(&commit);
++
++			*data = (*data & ~mask) | (saved_data & mask);
++		}
+ 		/* A timed-out SRAM write may still complete. Keep its owner
+ 		 * for teardown, but do not continue processing this packet.
+ 		 */
+-		commit_done = !airoha_ppe_foe_commit_entry(ppe, &e->data,
+-							   hash, rx_wlan, sampled);
++		commit_done = !airoha_ppe_foe_commit_entry(ppe, &commit, hash, rx_wlan, sampled);
++		e->data.ib1 = commit.ib1;
+ 		e->dpi_epoch = ppe->audit_dpi_epoch;
+ 		e->hash = hash;
+ 		e->slot_gen = ppe->slots[hash].generation;
+@@ -1898,9 +1975,14 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 			goto unlock;
+ 		if (verify_l2)
+ 			airoha_ppe_verify_migration(ppe, e);
++		migrated = has_data && e->hash == hash;
++		if (migrated && (migrate_only || !rx_wlan) && !skb->priority)
++			skb->priority = FIELD_GET(AIROHA_FOE_QID, saved_data);
++		if (migrate_only)
++			goto unlock;
+ 	}
+ 
+-	if (commit_done)
++	if (commit_done || migrate_only)
+ 		goto unlock;
+ 	if (fin_relearn)
+ 		goto unlock;
+@@ -1918,6 +2000,8 @@ l2_lookup:
+ 		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
++
++	return migrated;
+ }
+ 
+ static int
+@@ -3709,7 +3793,55 @@ static void airoha_ppe_check_skb_internal(struct airoha_ppe_dev *dev,
+ 		return;
+ 
+ 	ppe->foe_check_time[hash] = now;
+-	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan, fin_relearn);
++	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan, fin_relearn, false);
++}
++
++bool airoha_ppe_check_skb_migrate(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++				  u16 hash, bool rx_wlan)
++{
++	struct airoha_ppe *ppe = dev->priv;
++	struct airoha_flow_table_entry *e;
++	struct airoha_foe_entry key;
++	bool matched = false;
++	u32 index;
++	u8 ds;
++
++	if (!airoha_is_7581(ppe->eth))
++		return false;
++	if (hash < airoha_ppe_get_total_num_entries(ppe) &&
++	    airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan, false, true))
++		return true;
++	if (!airoha_ppe_skb_l4_key(skb, rx_wlan, &key, &ds))
++		return false;
++	if (READ_ONCE(ppe->preserve_ecn) &&
++	    (ds & INET_ECN_MASK) != INET_ECN_NOT_ECT)
++		return false;
++
++	index = airoha_ppe_foe_get_entry_hash(ppe, &key);
++	spin_lock_bh(&ppe_lock);
++	hlist_for_each_entry(e, &ppe->foe_flow[index], list) {
++		struct airoha_foe_entry *old;
++		struct airoha_ppe_slot *slot;
++
++		if (e->type != FLOW_TYPE_L4 || e->hash == 0xffff ||
++		    e->hash == hash || !airoha_ppe_foe_compare_entry(e, &key))
++			continue;
++		slot = &ppe->slots[e->hash];
++		if (slot->owner != AIROHA_PPE_SLOT_OWNER_NF || slot->generation != e->slot_gen)
++			continue;
++		old = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
++		if (!old ||
++		    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, old->ib1) != AIROHA_FOE_STATE_BIND ||
++		    !airoha_ppe_foe_compare_entry(e, old))
++			continue;
++		if (!skb->priority)
++			skb->priority = FIELD_GET(AIROHA_FOE_QID, *airoha_ppe_l4_data(old));
++		matched = true;
++		break;
++	}
++	spin_unlock_bh(&ppe_lock);
++
++	return matched;
+ }
+ 
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+@@ -3806,6 +3938,50 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
++#define AIROHA_SQM_GEN_OFFSET	0x5e6010
++
++void airoha_ppe_sync_sqm_wan_chan(struct airoha_ppe *ppe)
++{
++	struct airoha_npu *npu;
++	u32 __iomem *cfg;
++	u32 port, orig, ov;
++
++	npu = rcu_dereference_protected(ppe->audit_npu,
++					lockdep_is_held(&flow_offload_mutex));
++	if (!npu || !npu->binary_base ||
++	    npu->binary_size < AIROHA_SQM_GEN_OFFSET + 21 * sizeof(u32))
++		goto clear;
++	cfg = npu->binary_base + AIROHA_SQM_GEN_OFFSET;
++	if (!readl(cfg + 1))
++		goto clear;
++	port = readl(cfg + 12);
++	ov = readl(cfg + 19);
++	orig = readl(cfg + 20);
++	if (!port || port > U8_MAX || !ov || ov > AIROHA_NUM_QOS_CHANNELS ||
++	    orig >= AIROHA_NUM_QOS_CHANNELS)
++		goto clear;
++
++	WRITE_ONCE(ppe->sqm_wan_pse_port, port);
++	WRITE_ONCE(ppe->sqm_wan_chan_orig, orig);
++	WRITE_ONCE(ppe->sqm_wan_chan_override, ov);
++	return;
++clear:
++	WRITE_ONCE(ppe->sqm_wan_chan_override, 0);
++}
++
++static void airoha_ppe_sqm_sync_work(struct work_struct *work)
++{
++	struct airoha_ppe *ppe = container_of(to_delayed_work(work),
++					     struct airoha_ppe, sqm_sync);
++
++	mutex_lock(&flow_offload_mutex);
++	if (ppe->sqm_chan_mask[0] || ppe->sqm_chan_mask[1]) {
++		airoha_ppe_sync_sqm_wan_chan(ppe);
++		schedule_delayed_work(&ppe->sqm_sync, HZ);
++	}
++	mutex_unlock(&flow_offload_mutex);
++}
++
+ /* CT lab observer. The kernel is the only user of the indirect IFC port.
+  * Core 4 owns all policy decisions for a verified directional lease.
+  */
+@@ -4313,6 +4489,8 @@ static int ifc_stop(struct airoha_ifc *ifc)
+ 		if (box)
+ 			ifc_publish(&ifc[i], box, 0, NULL, false);
+ 	}
++	airoha_ppe_sync_sqm_wan_chan(ifc->ppe);
++	WRITE_ONCE(ifc->ppe->ifc_migrate_until, jiffies + 2 * HZ);
+ 	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg);
+ 	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != ifc->cfg)
+ 		goto isolate;
+@@ -4352,7 +4530,7 @@ static int ifc_migration(struct airoha_ifc *g, struct ifc_binding *pair)
+ 		return -EAGAIN;
+ 	}
+ 	if (g->bounded && g->migrated && g->samples && old->qid == 1 &&
+-	    old->slot != pair[d].slot && pair[d].qid == 3 &&
++	    old->slot != pair[d].slot && (pair[d].qid == 1 || pair[d].qid == 3) &&
+ 	    pair[!d].qid == 3)
+ 		return -EREMCHG;
+ 	if (!ifc_same(old, &pair[d]))
+@@ -4596,6 +4774,7 @@ static int ifc_disable_group(struct airoha_ifc *g)
+ 	wmb();
+ 	spin_unlock_bh(&ppe_lock);
+ 	ifc_publish(g, box, 0, NULL, false);
++	WRITE_ONCE(g->ppe->ifc_migrate_until, jiffies + 2 * HZ);
+ 	if (ifc_page(eth, 2, IFC_ROW + g->index, 2, true, &disabled, 1) ||
+ 	    ifc_page(eth, 2, IFC_ROW + g->index, 2, false, &disabled, 1) || disabled)
+ 		return -EIO;
+@@ -4909,6 +5088,7 @@ static void ifc_tick(struct work_struct *work)
+ 	int err;
+ 
+ 	mutex_lock(&flow_offload_mutex);
++	airoha_ppe_sync_sqm_wan_chan(ifc->ppe);
+ 	if (ifc->pool && ifc->pool->mask) {
+ 		ifc_schedule(ifc);
+ 		goto out;
+@@ -5030,6 +5210,7 @@ static int ifc_install(struct airoha_ifc *ifc, bool down)
+ 	row.tcam[0][8][0] = 0x42;
+ 	row.tcam[0][8][1] = 0xc2;
+ 	row.action[2][0] = 0xc8000000 | ((IFC_GROUP + ifc->index) << 16);
++	WRITE_ONCE(ifc->ppe->ifc_migrate_until, jiffies + 2 * HZ);
+ 	if (ifc_transfer(eth, ifc->index, &row, IFC_INSTALL) || ifc_transfer(eth, ifc->index, &check, IFC_SAVE) ||
+ 	    memcmp(row.action, check.action, sizeof(row.action)))
+ 		return -EIO;
+@@ -5045,6 +5226,7 @@ static int ifc_start(struct airoha_ifc *ifc, bool down)
+ 
+ 	if (!box || !airoha_ppe_use_cpu_init(eth) || !(airoha_fe_rr(eth, 0x70) & 4))
+ 		return -ENODEV;
++	airoha_ppe_sync_sqm_wan_chan(ifc->ppe);
+ 	ifc->policy_gen = ifc_policy_gen(box);
+ 	if (ifc->pool && ifc->pool->mask && ifc->policy_gen != ifc->pool->gen)
+ 		return -ESTALE;
+@@ -5070,6 +5252,7 @@ static int ifc_start(struct airoha_ifc *ifc, bool down)
+ 	for (i = 0; i < ifc->count; i++)
+ 		if (ifc_install(&ifc[i], down))
+ 			goto rollback;
++	WRITE_ONCE(ifc->ppe->ifc_migrate_until, jiffies + 2 * HZ);
+ 	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg | 1);
+ 	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1))
+ 		goto rollback;
+@@ -5329,6 +5512,8 @@ int airoha_ppe_init(struct airoha_eth *eth)
+ 	if (!ppe->slots)
+ 		return -ENOMEM;
+ 	INIT_DELAYED_WORK(&ppe->intra_gc, airoha_intra_gc);
++	INIT_DELAYED_WORK(&ppe->sqm_sync, airoha_ppe_sqm_sync_work);
++	ppe->ifc_migrate_until = jiffies;
+ 	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
+ 	ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
+ 				       GFP_KERNEL);
+@@ -5583,6 +5768,7 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
+ 	}
+ 	spin_unlock_bh(&ppe_lock);
+ 	cancel_delayed_work_sync(&ppe->intra_gc);
++	disable_delayed_work_sync(&ppe->sqm_sync);
+ 	spin_lock_bh(&ppe_lock);
+ 	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++)
+ 		hlist_for_each_entry_safe(flow, next, &ppe->intra_flows[bucket], node)
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+index a9f4bde..57def81 100644
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -12,6 +12,8 @@
+ #include <linux/workqueue.h>
+ 
+ enum {
++	PPE_CPU_REASON_UN_HIT = 0x0d,
++	PPE_CPU_REASON_HIT_UNBIND = 0x0e,
+ 	PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED = 0x0f,
+ };
+ 
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+index d2347c6..3e01bed 100644
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -428,7 +428,8 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 	/* As ip_forward() does for the packets the flow did not take. */
+ 	if (flow->priority)
+ 		skb->priority = flow->priority;
+-	else if (READ_ONCE(dev_net(skb->dev)->ipv4.sysctl_ip_fwd_update_priority))
++	else if (!skb->priority &&
++		 READ_ONCE(dev_net(skb->dev)->ipv4.sysctl_ip_fwd_update_priority))
+ 		skb->priority = rt_tos2priority(iph->tos);
+ 
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)

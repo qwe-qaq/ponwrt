@@ -1,0 +1,165 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: reuse a verified IFC hash on duplex TCP re-entry
+
+A returning upload can race the CPU forwarding path while still in Q3.
+Remember its retired meter slot after a successful return. Reuse it in
+the same group only for a live matching home generation, policy and DPI
+epoch. Keep the resume record separate from intervening downlink leases.
+Leave initial learning and conflicting slots to the hardware.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4049,6 +4049,8 @@
+ 	u32 home_slot, home_ok;
+ 	u64 home_gen;
+ 	bool drained;
++	u32 meter_slot, resume_slot, resume_ok, resume_policy, resume_epoch;
++	u64 meter_gen, resume_gen;
+ 	bool active, isolated, stopping;
+ };
+ 
+@@ -4236,23 +4238,29 @@
+ 
+ static u32 ifc_policy_gen(u32 __iomem *box);
+ 
+-static struct airoha_flow_table_entry *ifc_home_flow(struct airoha_ifc *group)
++static struct airoha_flow_table_entry *ifc_home_flow(struct airoha_ifc *group, bool enter)
+ {
+ 	struct airoha_ppe *ppe = group->ppe;
+ 	struct ifc_binding *binding = group->pair;
+ 	struct airoha_flow_table_entry *flow;
+ 	struct airoha_foe_entry *entry;
+ 	u32 limit = airoha_ppe_get_total_sram_num_entries(ppe);
+-	u32 index;
++	u32 index, target = enter ? group->meter_slot : group->home_slot;
++	u64 generation = enter ? group->meter_gen : group->home_gen;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+-	if (!group->automatic || !group->tcp || group->direction || !group->migrated ||
+-	    !group->home_gen || group->home_slot >= limit || binding->slot >= limit ||
++	if (enter && (group->resume_slot != binding->slot ||
++		      group->resume_gen != binding->generation ||
++		      group->resume_policy != group->policy_gen ||
++		      group->resume_epoch != group->dpi_epoch))
++		return NULL;
++	if (!group->automatic || !group->tcp || group->direction || group->migrated == enter ||
++	    !generation || target >= limit || binding->slot >= limit ||
+ 	    group->pair[1].slot >= limit || !ifc_current(group) ||
+-	    ppe->slots[group->home_slot].owner != AIROHA_PPE_SLOT_OWNER_NONE ||
+-	    ppe->slots[group->home_slot].generation != group->home_gen + 1)
++	    ppe->slots[target].owner != AIROHA_PPE_SLOT_OWNER_NONE ||
++	    ppe->slots[target].generation != generation + 1)
+ 		return NULL;
+-	entry = airoha_ppe_foe_get_entry_locked(ppe, group->home_slot);
++	entry = airoha_ppe_foe_get_entry_locked(ppe, target);
+ 	if (!entry ||
+ 	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) != AIROHA_FOE_STATE_INVALID ||
+ 	    memcmp(&binding->orig, &entry->ipv4.orig_tuple, sizeof(binding->orig)) ||
+@@ -4281,38 +4289,39 @@
+ 	return NULL;
+ }
+ 
+-static int ifc_restore_hash(struct airoha_ifc *head)
++static int ifc_switch_hash(struct airoha_ifc *head, bool enter)
+ {
+ 	struct airoha_ppe *ppe = head->ppe;
+ 	struct airoha_flow_table_entry *flow = NULL;
+ 	struct airoha_ifc *group = NULL;
+ 	struct airoha_foe_entry copy;
+ 	u32 __iomem *box = ifc_box(head);
+-	u32 data = 0;
++	u32 data = 0, target = 0, cfg = head->cfg | enter;
+ 	bool sampled = false, saved = false;
+ 	int err = 0;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	if (box && head->count == 2 && !head->direction && !head->isolated &&
+ 	    ifc_policy_gen(box) == head->policy_gen &&
+-	    airoha_fe_rr(ppe->eth, REG_FE_CSR_IFC_CFG) == (head->cfg | 1)) {
++	    airoha_fe_rr(ppe->eth, REG_FE_CSR_IFC_CFG) == (head->cfg | !enter)) {
+ 		for (int index = 0; index < head->count; index++) {
+ 			group = head + index;
+-			if (!group->drained)
++			if (enter ? !group->resume_gen : !group->drained)
+ 				continue;
+-			flow = ifc_home_flow(group);
++			flow = ifc_home_flow(group, enter);
+ 			if (flow)
+ 				break;
+ 		}
+ 	}
+ 	if (flow) {
++		target = enter ? group->meter_slot : group->home_slot;
++		group->resume_gen = 0;
+ 		copy = flow->data;
+ 		err = airoha_ppe_retire_binding(ppe, flow, &sampled, &data, &saved, true);
+ 		if (!err && saved) {
+ 			copy.ipv4.data = data;
+-			err = airoha_ppe_foe_commit_entry(ppe, &copy, group->home_slot,
+-							  false, sampled);
+-			flow->hash = group->home_slot;
++			err = airoha_ppe_foe_commit_entry(ppe, &copy, target, false, sampled);
++			flow->hash = target;
+ 			flow->slot_gen = ppe->slots[flow->hash].generation;
+ 			flow->data.ib1 = copy.ib1;
+ 		} else if (err == -ESTALE) {
+@@ -4320,13 +4329,24 @@
+ 			err = 0;
+ 		}
+ 	}
+-	airoha_fe_wr(ppe->eth, REG_FE_CSR_IFC_CFG, head->cfg);
+-	if (airoha_fe_rr(ppe->eth, REG_FE_CSR_IFC_CFG) != head->cfg)
+-		err = -EIO;
++	if (!err || !enter) {
++		airoha_fe_wr(ppe->eth, REG_FE_CSR_IFC_CFG, cfg);
++		if (airoha_fe_rr(ppe->eth, REG_FE_CSR_IFC_CFG) != cfg)
++			err = -EIO;
++	}
+ 	if (!err && flow && saved) {
+ 		airoha_ppe_verify_migration(ppe, flow);
+-		if (flow->hash == group->home_slot)
++		if (flow->hash == target && enter) {
++			head->resume_ok++;
++		} else if (flow->hash == target) {
++			group->meter_slot = group->pair[0].slot;
++			group->meter_gen = group->pair[0].generation;
++			group->resume_slot = target;
++			group->resume_gen = flow->slot_gen;
++			group->resume_policy = group->policy_gen;
++			group->resume_epoch = group->dpi_epoch;
+ 			head->home_ok++;
++		}
+ 	}
+ 	spin_unlock_bh(&ppe_lock);
+ 	return err;
+@@ -4724,7 +4744,7 @@
+ 	}
+ 	airoha_ppe_sync_sqm_wan_chan(ifc->ppe);
+ 	WRITE_ONCE(ifc->ppe->ifc_migrate_until, jiffies + 2 * HZ);
+-	failed = ifc_restore_hash(ifc) != 0;
++	failed = ifc_switch_hash(ifc, false) != 0;
+ 	for (i = 0; i < ifc->count; i++)
+ 		ifc[i].drained = false;
+ 	if (failed && airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != ifc->cfg)
+@@ -5493,8 +5513,7 @@
+ 		if (ifc_install(&ifc[i], down))
+ 			goto rollback;
+ 	WRITE_ONCE(ifc->ppe->ifc_migrate_until, jiffies + 2 * HZ);
+-	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg | 1);
+-	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1))
++	if (ifc_switch_hash(ifc, true))
+ 		goto rollback;
+ 	if (ifc->pool && ifc->pool->mask && ifc_policy_gen(box) != ifc->pool->gen) {
+ 		if (ifc->pool->persistent)
+@@ -5717,8 +5736,8 @@
+ 			   peer_valid && g->migrated, g->seq, ack, kbps, decision,
+ 			   peer_valid ? g->pair[g->direction].qid : 0);
+ 	}
+-	seq_printf(s, " homeok=%u drainok=%u drainms=%u",
+-		   ifc->home_ok, ifc->drain_ok, ifc->drain_ms);
++	seq_printf(s, " resumeok=%u homeok=%u drainok=%u drainms=%u",
++		   ifc->resume_ok, ifc->home_ok, ifc->drain_ok, ifc->drain_ms);
+ 	seq_printf(s, " handoffok=%u handofffail=%u handoffabort=%u handofftimeout=%u handoffms=%u\n",
+ 		   ifc->handoff_ok + ifc[1].handoff_ok,
+ 		   ifc->handoff_fail + ifc[1].handoff_fail,

@@ -1,0 +1,114 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: stage drained uplinks beside a busy IFC home
+
+A different unbound tuple can occupy a retired bucket head while a
+wired TCP flow is metered. Relearning the drained flow after switching
+the hash can reorder packets. Recheck the original generation, hash
+mapping and occupant, then stage the flow in the next invalid slot.
+Keep the unrelated entry intact and remember the new resume lease.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4092,7 +4092,7 @@
+ 	u32 handoff_ok, handoff_fail, handoff_abort, handoff_timeout, handoff_ms;
+ 	u32 drain_ok, drain_ms, down_drain_ok, drain_extended;
+ 	u32 drain_high, drain_peak, drain_busy;
+-	u32 home_slot, home_ok;
++	u32 home_slot, home_ok, home_spare;
+ 	u32 home_skip, home_retry, down_first_ok, down_home_ok;
+ 	u32 slot_retry, slot_miss, slot_busy, slot_stale, slot_tuple, slot_source;
+ 	u32 enter_skip, stage_skip;
+@@ -4314,6 +4314,24 @@
+ 	if (!entry)
+ 		group->slot_miss++;
+ 	return entry;
++}
++
++static bool ifc_spare_home(struct airoha_ifc *group, u32 target)
++{
++	struct airoha_ppe *ppe = group->ppe;
++	struct airoha_foe_entry *entry;
++	u32 home = group->home_slot, expected;
++
++	if (group->direction || !group->drained || !group->home_gen ||
++	    !ifc_first_target(group, &expected) || expected != home || target != home + 1 ||
++	    ppe->slots[home].owner != AIROHA_PPE_SLOT_OWNER_NONE ||
++	    ppe->slots[home].generation != group->home_gen + 1)
++		return false;
++	entry = ifc_read_slot(group, home);
++	if (!entry || FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) != AIROHA_FOE_STATE_UNBIND ||
++	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) != PPE_PKT_TYPE_IPV4_HNAPT)
++		return false;
++	return memcmp(&group->pair[0].orig, &entry->ipv4.orig_tuple, sizeof(group->pair[0].orig));
+ }
+ 
+ static struct airoha_flow_table_entry *
+@@ -4326,6 +4344,7 @@
+ 	u32 limit = airoha_ppe_get_total_sram_num_entries(ppe);
+ 	u32 index;
+ 	u64 generation = enter ? group->meter_gen : group->home_gen;
++	bool spare = !enter && target != group->home_slot;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+ 	if (enter && !first && (group->resume_slot != binding->slot ||
+@@ -4337,9 +4356,12 @@
+ 	    (group->direction && (!group->bounded || (enter ? !first : !group->samples))) ||
+ 	    target >= limit || binding->slot >= limit ||
+ 	    group->pair[!group->direction].slot >= limit)
++		return NULL;
++	if (spare && !ifc_spare_home(group, target))
+ 		return NULL;
+ 	if (!ifc_current(group) ||
+-	    (!first && (!generation || ppe->slots[target].generation != generation + 1))) {
++	    (!first && !spare &&
++	     (!generation || ppe->slots[target].generation != generation + 1))) {
+ 		group->slot_stale++;
+ 		return NULL;
+ 	}
+@@ -4354,8 +4376,9 @@
+ 		group->slot_busy++;
+ 		return NULL;
+ 	}
+-	if (!first && (memcmp(&binding->orig, &entry->ipv4.orig_tuple, sizeof(binding->orig)) ||
+-		       memcmp(&binding->nat, &entry->ipv4.new_tuple, sizeof(binding->nat)))) {
++	if (!first && !spare &&
++	    (memcmp(&binding->orig, &entry->ipv4.orig_tuple, sizeof(binding->orig)) ||
++	     memcmp(&binding->nat, &entry->ipv4.new_tuple, sizeof(binding->nat)))) {
+ 		group->slot_tuple++;
+ 		return NULL;
+ 	}
+@@ -4545,7 +4568,13 @@
+ 							     targets[index], NULL);
+ 				if (flows[index])
+ 					head->home_retry++;
+-				else
++				else if (!group->direction && group->bounded &&
++					 group->home_slot < PPE_SRAM_NUM_ENTRIES) {
++					targets[index]++;
++					flows[index] = ifc_home_flow(group, false, false,
++								     targets[index], NULL);
++				}
++				if (!flows[index])
+ 					head->home_skip++;
+ 			}
+ 		}
+@@ -4586,6 +4615,8 @@
+ 			group->resume_gen = flow->slot_gen;
+ 			group->resume_policy = group->policy_gen;
+ 			group->resume_epoch = group->dpi_epoch;
++			if (target != group->home_slot)
++				head->home_spare++;
+ 			head->home_ok++;
+ 		}
+ 	}
+@@ -6005,7 +6036,8 @@
+ 	seq_printf(s, " firstok=%u downfirst=%u downhome=%u homeskip=%u homeretry=%u",
+ 		   ifc->first_ok, ifc->down_first_ok, ifc->down_home_ok,
+ 		   ifc->home_skip, ifc->home_retry);
+-	seq_printf(s, " downdrain=%u drainextend=%u", ifc->down_drain_ok, ifc->drain_extended);
++	seq_printf(s, " homespare=%u downdrain=%u drainextend=%u",
++		   ifc->home_spare, ifc->down_drain_ok, ifc->drain_extended);
+ 	seq_printf(s, " slotretry=%u slotmiss=%u slotbusy=%u slotstale=%u",
+ 		   ifc->slot_retry + ifc[1].slot_retry, ifc->slot_miss + ifc[1].slot_miss,
+ 		   ifc->slot_busy + ifc[1].slot_busy, ifc->slot_stale + ifc[1].slot_stale);

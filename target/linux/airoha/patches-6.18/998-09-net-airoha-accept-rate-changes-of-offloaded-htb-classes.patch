@@ -1,0 +1,42 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: accept rate changes of offloaded HTB classes
+
+airoha_tc_htb_modify_queue() refused any request whose parent_classid
+is not TC_HTB_CLASSID_ROOT. sch_htb sets parent_classid only for
+TC_HTB_LEAF_ALLOC_QUEUE and leaves it zero for TC_HTB_NODE_MODIFY, so
+"tc class change" on an offloaded class always failed with EINVAL and
+the QDMA meter rate of a channel could only be set when the class was
+created.
+
+Check the parent in airoha_tc_htb_alloc_leaf_queue(), where the flat
+hierarchy is actually established, and let NODE_MODIFY reprogram the
+channel meter.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3779,11 +3779,6 @@
+ 	u32 rate = div_u64(opt->rate, 1000) << 3; /* kbps */
+ 	int err;
+ 
+-	if (opt->parent_classid != TC_HTB_CLASSID_ROOT) {
+-		NL_SET_ERR_MSG_MOD(opt->extack, "invalid parent classid");
+-		return -EINVAL;
+-	}
+-
+ 	err = airoha_qdma_set_tx_rate_limit(dev, channel, rate, opt->quantum);
+ 	if (err)
+ 		NL_SET_ERR_MSG_MOD(opt->extack,
+@@ -3800,6 +3795,12 @@
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_qdma *qdma;
+ 
++	/* Only a flat hierarchy maps onto the QDMA channels. */
++	if (opt->parent_classid != TC_HTB_CLASSID_ROOT) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "invalid parent classid");
++		return -EINVAL;
++	}
++
+ 	/* Here we need to check the requested QDMA channel is not already
+ 	 * in use by another net_device running on the same QDMA block.
+ 	 */

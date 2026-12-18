@@ -1,0 +1,30 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: mt76: mt7915: deliver 98K Ethernet subframes individually
+
+The PPE can forward the rest of an A-MSDU without sending the last
+subframe to the CPU. Waiting for it in mt76_rx_release_burst delays
+host delivery until another MPDU arrives on the same receive queue.
+
+The 98K handles BA and replay checks for translated Ethernet traffic.
+Validate the Ethernet header and RFC1042 destination before releasing
+each returned subframe. Keep native 802.11 and other transports unchanged.
+
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -537,6 +537,16 @@
+ 		}
+ 	} else {
+ 		status->flag |= RX_FLAG_8023;
++		if (status->amsdu &&
++		    (q == MT_RXQ_NPU0 || q == MT_RXQ_NPU1) &&
++		    mt7915_npu_is_98k(dev)) {
++			if (skb->len < ETH_HLEN ||
++			    ether_addr_equal(skb->data, rfc1042_header))
++				return -EINVAL;
++			status->amsdu = false;
++			status->first_amsdu = false;
++			status->last_amsdu = false;
++		}
+ 		mt7915_wed_check_ppe(dev, &dev->mt76.q_rx[q], msta, skb,
+ 				     *info);
+ 	}

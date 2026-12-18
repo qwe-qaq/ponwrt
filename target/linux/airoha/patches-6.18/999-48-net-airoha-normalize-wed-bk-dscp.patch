@@ -1,0 +1,45 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: keep WED hardware offload on TID 0 to prevent WDMA blocking
+
+On AN7581 with MT7916D WED v1 TX offload (FE_PSE_PORT_GDM3), PPE stamps
+IB2.DSCP onto offloaded packets before forwarding through the shared
+1024-entry WDMA1 RX0 ring and 4096-token WED buffer pool.
+
+Hardware-offloaded WED frames bypass mac80211 TX BA negotiation, so
+non-zero DSCP values that map to non-zero WMM TIDs (including AC_BK
+CS1/CS2/LE and even AC_VI EF) transmit without TX A-MPDU aggregation or
+in starved queues, filling the per-STA queue to 2054 frames, exhausting
+all 4096 WED TX tokens, and head-of-line blocking WDMA1 RX0 (1022/1024)
+for 450-1480 ms across all hardware-offloaded Wi-Fi downlink flows.
+
+Clear IB2.DSCP to 0 (BE / TID 0) when binding FE_PSE_PORT_GDM3 (WED)
+entries in airoha_ppe_foe_insert_entry(). Wired ports (GDM1/GDM2/GDM4)
+retain their original DSCP markings, and ECN preservation checks still
+run before hardware binding.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1845,6 +1845,13 @@ static u32 *airoha_ppe_bind_dscp(struct sk_buff *skb, struct airoha_foe_entry *e
+ 	return &entry->ipv4.ib2;
+ }
+ 
++static u8 airoha_ppe_wed_dscp(u32 ib2, u8 ds)
++{
++	if (FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, ib2) == FE_PSE_PORT_GDM3)
++		return 0;
++	return ds & INET_DSCP_MASK;
++}
++
+ static bool airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+ 					u32 hash, bool rx_wlan,
+@@ -1955,7 +1962,7 @@ static bool airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					 AIROHA_FOE_STATE_BIND);
+ 		if (ib2)
+ 			*ib2 = (*ib2 & ~AIROHA_FOE_IB2_DSCP) |
+-			       FIELD_PREP(AIROHA_FOE_IB2_DSCP, ds & INET_DSCP_MASK);
++			       FIELD_PREP(AIROHA_FOE_IB2_DSCP, airoha_ppe_wed_dscp(*ib2, ds));
+ 		commit = e->data;
+ 		if (has_data) {
+ 			u32 mask = AIROHA_FOE_CHANNEL | AIROHA_FOE_QID | AIROHA_FOE_SHAPER_ID;

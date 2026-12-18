@@ -1,0 +1,23 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: skip bound DPI mirroring on AN7581 WED RX
+
+A WLAN client sending 240 UDP packets to port 8443 delivered 449
+packets on the WAN, with duplicate sequences from packet 32 onward.
+Skip the DPI mark for WED ingress when committing the hardware entry.
+Keep prebind inspection and the wired and reverse paths unchanged.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1355,7 +1355,11 @@
+ 
+ 	ifc_revoke_slot(ppe, hash);
+ 	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
+-	if (!sampled && airoha_ppe_should_mark_dpi(ppe, e))
++	/* On AN7581 WED RX the bound DPI copy also reaches the WAN.
++	 * Keep prebind sampling on this path, without a second copy.
++	 */
++	if (!(rx_wlan && airoha_is_7581(eth)) && !sampled &&
++	    airoha_ppe_should_mark_dpi(ppe, e))
+ 		hwe->ipv4.data |= AIROHA_FOE_DPI;
+ 	wmb();
+ 

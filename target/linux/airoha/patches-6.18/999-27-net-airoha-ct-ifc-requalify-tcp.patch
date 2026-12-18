@@ -1,0 +1,47 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: requalify a relearned CT TCP bulk binding
+
+A measured TCP flow can reappear in a different Q3 slot with both NAT
+tuples and the entire reverse binding intact. Retire the old action and
+permit, but let the normal stability scan qualify this candidate again
+without the ten-second failed-migration penalty. Require a fresh lease,
+migration and measurement before demotion. Keep the penalty for failed
+initial migrations, same-slot reuse and reverse binding changes.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4151,4 +4151,8 @@
+ 		return -EAGAIN;
+ 	}
++	if (g->bounded && g->migrated && g->samples && old->qid == 1 &&
++	    old->slot != pair[d].slot && pair[d].qid == 3 &&
++	    pair[!d].qid == 3)
++		return -EREMCHG;
+ 	if (!ifc_same(old, &pair[d]))
+ 		return -ESTALE;
+@@ -4439,4 +4443,6 @@
+ 	err = pair ? ifc_migration(g, pair) : -EAGAIN;
+ 	if (err) {
++		if (err == -EREMCHG && p->persistent)
++			return err;
+ 		if (g->samples || err != -EAGAIN || ++g->retries >= 10)
+ 			return -ESTALE;
+@@ -4532,10 +4538,13 @@
+ 		err = ifc_poll_group(g, p, &decision[i]);
+-		if (err == -ESTALE) {
+-			u32 k = p->cursor++ % ARRAY_SIZE(p->backoff);
++		if (err == -ESTALE || err == -EREMCHG) {
+ 			u32 j;
+ 
+-			p->backoff[k].key = g->pair[0];
+-			p->backoff[k].direction = g->direction;
+-			p->backoff[k].until = jiffies + 10 * HZ;
++			if (err == -ESTALE) {
++				u32 k = p->cursor++ % ARRAY_SIZE(p->backoff);
++
++				p->backoff[k].key = g->pair[0];
++				p->backoff[k].direction = g->direction;
++				p->backoff[k].until = jiffies + 10 * HZ;
++			}
+ 			for (j = 0; j < p->eligible; j++)
+ 				if (ifc_tuple_pair(p->choices[j].pair, g->pair))

@@ -1,0 +1,218 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: preserve CT IFC peer leases and bound direction slices
+
+Keep the 15 second shared-pressure deadline across migration failures.
+Revoke and disable only the stale row, defer its tuple for this direction
+and reuse the vacancy without resetting a healthy peer or its samples.
+Keep both saved rows until the common restore completes.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3792,6 +3792,13 @@
+ 	u32 mask, gen, scan, missed, previous, preferred, overflow;
+ 	u32 eligible, waiting, measured, maxwait, rotations;
+ 	unsigned long until, slice;
++	bool shared;
++	struct {
++		struct ifc_binding key;
++		unsigned long until;
++		u32 direction;
++	} backoff[8];
++	u32 cursor;
+ };
+ 
+ struct airoha_ifc {
+@@ -4134,20 +4141,26 @@
+ 	if (gen != p->gen || gen != ifc_policy_gen(ifc_box(ifc)))
+ 		return -ESTALE;
+ 	p->scan = seq;
+-	if (!pressure)
+-		return -ENODATA;
+-	if (!ifc->active) {
+-		u32 d = pressure == 3 ? p->preferred : !(pressure & 1);
+-
+-		if (ifc->direction != d)
+-			p->previous = 0;
+-		ifc->direction = d;
+-	} else if (pressure == 3 && time_after_eq(jiffies, p->slice)) {
+-		p->preferred = !ifc->direction;
+-		return -ENODATA;
+-	}
+-	if (!(pressure & BIT(ifc->direction)))
+-		return -ENODATA;
++	/* Charge migration and retries to the same directional budget. */
++	if (pressure != 3) {
++		p->shared = false;
++		if (!pressure)
++			return -ENODATA;
++		p->preferred = !(pressure & 1);
++	} else if (!p->shared) {
++		p->shared = true;
++		p->preferred = ifc->direction;
++		p->slice = jiffies + 15 * HZ;
++	} else if (time_after_eq(jiffies, p->slice)) {
++		p->preferred ^= 1;
++		p->slice += 15 * HZ;
++	}
++	if (ifc->direction != p->preferred) {
++		if (ifc->active)
++			return -ENODATA;
++		p->previous = 0;
++		ifc->direction = p->preferred;
++	}
+ 
+ 	for_each_set_bit(i, p->bits, min_t(u32, 16384, airoha_ppe_get_total_sram_num_entries(ppe))) {
+ 		struct airoha_foe_entry *e;
+@@ -4247,6 +4260,19 @@
+ 	memcpy(p->last, p->choices, p->eligible * sizeof(*p->last));
+ }
+ 
++/* A failed migration can reappear with different slots on the next scan. */
++static bool ifc_deferred(struct ifc_pool *p, struct ifc_choice *c)
++{
++	u32 i;
++
++	for (i = 0; i < ARRAY_SIZE(p->backoff); i++)
++		if (p->backoff[i].key.generation && p->backoff[i].direction == p->preferred &&
++		    time_before(jiffies, p->backoff[i].until) &&
++		    ifc_tuple_pair(c->pair, &p->backoff[i].key))
++			return true;
++	return false;
++}
++
+ static struct ifc_choice *ifc_oldest(struct ifc_pool *p, u32 now)
+ {
+ 	struct ifc_choice *next = NULL;
+@@ -4256,7 +4282,7 @@
+ 		struct ifc_choice *c = &p->choices[i];
+ 
+ 		if (!c->used && c->stable && c->pair[0].qid == 3 && c->pair[1].qid == 3 &&
+-		    (!next || now - c->since > now - next->since))
++		    (!next || now - c->since > now - next->since) && !ifc_deferred(p, c))
+ 			next = c;
+ 	}
+ 	return next;
+@@ -4281,13 +4307,11 @@
+ 
+ /* Withdraw the old permit and disable its action before touching the key.
+  * Leave the other group's action, epoch, mailbox and counters untouched. */
+-static int ifc_replace(struct airoha_ifc *g, struct ifc_choice *c, u32 now)
+-{
+-	struct airoha_ifc *head = g - g->index;
++static int ifc_disable_group(struct airoha_ifc *g)
++{
+ 	struct airoha_eth *eth = g->ppe->eth;
+ 	u32 __iomem *box = ifc_box(g);
+ 	u32 disabled = 0;
+-	bool valid;
+ 
+ 	if (!box)
+ 		return -ENODEV;
+@@ -4301,6 +4325,22 @@
+ 	if (ifc_page(eth, 2, IFC_ROW + g->index, 2, true, &disabled, 1) ||
+ 	    ifc_page(eth, 2, IFC_ROW + g->index, 2, false, &disabled, 1) || disabled)
+ 		return -EIO;
++	g->lease = g->samples = 0;
++	g->migrated = false;
++	g->pair[g->direction].slot = U32_MAX;
++	g->pair[g->direction].qid = 0;
++	return 0;
++}
++
++static int ifc_replace(struct airoha_ifc *g, struct ifc_choice *c, u32 now)
++{
++	struct airoha_ifc *head = g - g->index;
++	bool valid;
++	int err;
++
++	err = ifc_disable_group(g);
++	if (err)
++		return err;
+ 	ifc_assign(g, c, now);
+ 	spin_lock_bh(&ppe_lock);
+ 	valid = ifc_current(g);
+@@ -4344,8 +4384,6 @@
+ 
+ 		if (*decision > 2 || readl(box + 17) != g->seq)
+ 			return -EIO;
+-		if (*decision)
+-			p->measured++;
+ 	}
+ 	if (ifc_page(g->ppe->eth, 3, IFC_GROUP + g->index, 0, false, w, 4))
+ 		return -EIO;
+@@ -4408,20 +4446,37 @@
+ 		ifc->arming = false;
+ 		if (ifc_start(ifc, ifc->direction))
+ 			goto reject;
+-		p->slice = jiffies + 15 * HZ;
+ 		p->waiting -= ifc->count;
+ 		return;
+ 	}
+ 	if (airoha_fe_rr(ifc->ppe->eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1))
+ 		goto fail;
+ 	for (i = 0; i < ifc->count; i++) {
+-		err = ifc_poll_group(ifc + i, p, &decision[i]);
++		struct airoha_ifc *g = ifc + i;
++
++		if (!g->lease)
++			continue;
++		err = ifc_poll_group(g, p, &decision[i]);
++		if (err == -ESTALE) {
++			u32 k = p->cursor++ % ARRAY_SIZE(p->backoff);
++			u32 j;
++
++			p->backoff[k].key = g->pair[0];
++			p->backoff[k].direction = g->direction;
++			p->backoff[k].until = jiffies + 10 * HZ;
++			for (j = 0; j < p->eligible; j++)
++				if (ifc_tuple_pair(p->choices[j].pair, g->pair))
++					p->choices[j].used = false;
++			if (ifc_disable_group(g))
++				goto fail;
++			continue;
++		}
+ 		if (err == -EIO)
+ 			goto fail;
+-		if (err == -ESTALE)
+-			goto rearm;
+ 		if (err)
+ 			goto reject;
++		if (decision[i])
++			p->measured++;
+ 	}
+ 	p->waiting = 0;
+ 	for (i = 0; i < p->eligible; i++)
+@@ -4429,10 +4484,17 @@
+ 			p->waiting++;
+ 			p->maxwait = max(p->maxwait, now - p->choices[i].since);
+ 		}
++	/* Keep count as the number of saved rows, even with a hole at 0. */
+ 	c = ifc_oldest(p, now);
+-	if (!c)
++	if (!c) {
++		if (!ifc->lease && (ifc->count == 1 || !ifc[1].lease))
++			goto rearm;
+ 		goto next;
+-	if (ifc->count == 1) {
++	}
++	if (!ifc->lease || (ifc->count == 2 && !ifc[1].lease)) {
++		victim = ifc->lease ? 1 : 0;
++		p->waiting--;
++	} else if (ifc->count == 1) {
+ 		struct airoha_ifc *g = ifc + 1;
+ 
+ 		if (ifc_transfer(ifc->ppe->eth, 1, &g->saved, IFC_SAVE) ||
+@@ -4459,6 +4521,13 @@
+ 		goto fail;
+ 	if (!err)
+ 		goto next;
++	if (err == -ESTALE && ifc_policy_gen(ifc_box(ifc)) == p->gen &&
++	    ifc->dpi_epoch == READ_ONCE(ifc->ppe->audit_dpi_epoch)) {
++		if (ifc_disable_group(ifc + victim))
++			goto fail;
++		p->waiting++;
++		goto next;
++	}
+ 	goto reject;
+ rearm:
+ 	if (ifc->active && ifc_stop(ifc))

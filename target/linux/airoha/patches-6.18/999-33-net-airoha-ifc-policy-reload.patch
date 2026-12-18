@@ -1,0 +1,164 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: rearm persistent IFC after policy reloads
+
+Withdraw stale permits on DPI epoch or policy generation changes.
+Allow ten 500 ms retries for Core 4 to publish a matching generation
+and map. Keep FE IFC leases on wired pairs since AN7581 WED uplink
+traffic bypasses the counters.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3844,7 +3844,7 @@ struct ifc_pool {
+ 	u32 eligible, waiting, measured_mask, maxwait, rotations;
+ 	unsigned long until, slice;
+ 	bool shared, persistent;
+-	u32 retry_ms;
++	u32 retry_ms, reloads;
+ 	struct {
+ 		struct ifc_binding key;
+ 		unsigned long until;
+@@ -4369,9 +4369,11 @@ static int ifc_candidates(struct airoha_
+ 	bool allow_tcp;
+ 
+ 	if (!npu || !npu->binary_base || npu->binary_size < 0x61f010 ||
+-	    !ifc_box(ifc) || !ifc_box(ifc + 1) || !READ_ONCE(ppe->hw_initialized) ||
+-	    ifc->dpi_epoch != READ_ONCE(ppe->audit_dpi_epoch))
++	    !ifc_box(ifc) || !ifc_box(ifc + 1) || !READ_ONCE(ppe->hw_initialized))
+ 		return -ENODEV;
++	if (ifc->dpi_epoch != READ_ONCE(ppe->audit_dpi_epoch) ||
++	    p->gen != ifc_policy_gen(ifc_box(ifc)))
++		return -ESTALE;
+ 	map = npu->binary_base + 0x61e000;
+ 	if (readl(map) != 0x49464d31)
+ 		return -ENODEV;
+@@ -4423,6 +4425,9 @@ static int ifc_candidates(struct airoha_
+ 			return -EIO;
+ 		}
+ 		pse = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, e->ipv4.ib2);
++		/* AN7581 WED/CDM4 ingress bypasses FE IFC counters.
++		 * Exclude GDM3 peers to reserve both groups for wired flows.
++		 */
+ 		if ((pse != 1 && pse != 9) ||
+ 		    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, e->ib1) != AIROHA_FOE_STATE_BIND ||
+ 		    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->ib1) != PPE_PKT_TYPE_IPV4_HNAPT ||
+@@ -4661,6 +4666,45 @@ static int ifc_poll_group(struct airoha_
+ 	return 0;
+ }
+ 
++static bool ifc_auto_ready(struct airoha_ifc *ifc, u32 gen);
++
++static bool ifc_reload(struct airoha_ifc *ifc)
++{
++	struct ifc_pool *p = ifc->pool;
++	struct airoha_npu *npu;
++	u32 __iomem *cfg;
++	u32 gen;
++
++	if (ifc->active && ifc_stop(ifc))
++		return false;
++	gen = ifc_policy_gen(ifc_box(ifc));
++	if (gen && ifc_auto_ready(ifc, gen)) {
++		p->gen = gen;
++		ifc->dpi_epoch = READ_ONCE(ifc->ppe->audit_dpi_epoch);
++		p->scan = 0;
++		p->retry_ms = 0;
++		p->reloads = 0;
++		return true;
++	}
++	npu = rcu_dereference_protected(ifc->ppe->audit_npu,
++					lockdep_is_held(&flow_offload_mutex));
++	if (!npu || !npu->binary_base || npu->binary_size < 0x61f010 ||
++	    !READ_ONCE(ifc->ppe->hw_initialized))
++		return false;
++	cfg = npu->binary_base + 0x5e6010;
++	if (!readl(cfg + 1) || readl(cfg + 9) || p->reloads >= 10)
++		return false;
++	p->reloads++;
++	p->retry_ms = 500;
++	return true;
++}
++
++static bool ifc_policy_changed(struct airoha_ifc *ifc)
++{
++	return ifc->pool->gen != ifc_policy_gen(ifc_box(ifc)) ||
++	       ifc->dpi_epoch != READ_ONCE(ifc->ppe->audit_dpi_epoch);
++}
++
+ static void ifc_schedule(struct airoha_ifc *ifc)
+ {
+ 	struct ifc_pool *p = ifc->pool;
+@@ -4669,8 +4713,11 @@ static void ifc_schedule(struct airoha_i
+ 	struct ifc_choice *c;
+ 	int err, i, victim;
+ 
+-	if ((!p->persistent && time_after_eq(jiffies, p->until)) || ifc->stopping)
++	if ((!p->persistent && time_after_eq(jiffies, p->until)) ||
++	    ifc->stopping || ifc->isolated)
+ 		goto finish;
++	if (p->reloads)
++		goto reload;
+ 	err = ifc_candidates(ifc, p);
+ 	if (err == -EAGAIN && ++p->missed < 3) {
+ 		schedule_delayed_work(&ifc->work, msecs_to_jiffies(50));
+@@ -4711,7 +4758,8 @@ static void ifc_schedule(struct airoha_i
+ 				goto reject;
+ 		}
+ 		ifc->arming = false;
+-		if (ifc_start(ifc, ifc->direction))
++		err = ifc_start(ifc, ifc->direction);
++		if (err)
+ 			goto reject;
+ 		p->waiting -= ifc->count;
+ 		return;
+@@ -4724,6 +4772,8 @@ static void ifc_schedule(struct airoha_i
+ 		if (!g->lease)
+ 			continue;
+ 		err = ifc_poll_group(g, p, &decision[i]);
++		if (err == -ESTALE && ifc_policy_changed(ifc))
++			goto reject;
+ 		if (err == -ESTALE || err == -EREMCHG) {
+ 			u32 j;
+ 
+@@ -4790,8 +4840,7 @@ static void ifc_schedule(struct airoha_i
+ 		goto fail;
+ 	if (!err)
+ 		goto next;
+-	if (err == -ESTALE && ifc_policy_gen(ifc_box(ifc)) == p->gen &&
+-	    ifc->dpi_epoch == READ_ONCE(ifc->ppe->audit_dpi_epoch)) {
++	if (err == -ESTALE && !ifc_policy_changed(ifc)) {
+ 		if (ifc_disable_group(ifc + victim))
+ 			goto fail;
+ 		p->waiting++;
+@@ -4809,11 +4858,18 @@ next:
+ fail:
+ 	ifc->failures++;
+ 	goto finish;
++reload:
++	if (ifc_reload(ifc))
++		goto rearm;
++	goto finish;
+ reject:
++	if (err == -ESTALE && p->persistent && !ifc->isolated && ifc_policy_changed(ifc))
++		goto reload;
+ 	ifc->rejected++;
+ finish:
+ 	if (ifc->active)
+ 		ifc_stop(ifc);
++	p->reloads = 0;
+ 	p->mask = p->waiting = p->eligible = p->measured_mask = p->retry_ms = 0;
+ 	p->persistent = false;
+ 	ifc->arming = false;
+@@ -4996,8 +5052,11 @@ static int ifc_start(struct airoha_ifc *
+ 	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg | 1);
+ 	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1))
+ 		goto rollback;
+-	if (ifc->pool && ifc->pool->mask && ifc_policy_gen(box) != ifc->pool->gen)
++	if (ifc->pool && ifc->pool->mask && ifc_policy_gen(box) != ifc->pool->gen) {
++		if (ifc->pool->persistent)
++			return ifc_stop(ifc) ?: -ESTALE;
+ 		goto rollback;
++	}
+ 	if ((!ifc->pool || !ifc->pool->mask) && !++ifc->epoch)
+ 		ifc->epoch++;
+ 	ifc->samples = 0;

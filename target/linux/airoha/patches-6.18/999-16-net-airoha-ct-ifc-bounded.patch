@@ -1,0 +1,131 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: opt into bounded TCP classification on CT
+
+Require IFC3 readiness and keep raw TCP commands 5/6 unchanged. Use
+commands 7/8 to publish protocol-tagged samples with the same pair,
+policy generation, timeout, and revocation checks as automatic UDP.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3676,9 +3676,11 @@
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
+ /* CT lab observer. The kernel is the only user of the indirect IFC port.
+- * Reserve one directional counter for a bounded test, never change queues.
++ * Core 4 owns all policy decisions for a verified directional lease.
+  */
+-#define IFC_V2 0x49464332
++#define IFC_V3 0x49464333
++#define IFC_UDP 0x49464332
++#define IFC_TCP 0x49464354
+ #define IFC_BOX 0x61d000
+ #define IFC_ROW 50
+ #define IFC_GROUP 30
+@@ -3697,7 +3699,7 @@
+ 	struct ifc_binding pair[2];
+ 	u32 __iomem *permit;
+ 	u32 policy_gen, dpi_epoch, direction, retries, rejected;
+-	bool automatic, arming, migrated, tcp;
++	bool automatic, arming, migrated, tcp, bounded;
+ 	u32 raw[4], raw_ms;
+ 	struct delayed_work work;
+ 	struct airoha_ppe *ppe;
+@@ -3869,7 +3871,12 @@
+ 	if (!npu || !npu->binary_base || npu->binary_size < IFC_BOX + 80)
+ 		return NULL;
+ 	box = npu->binary_base + IFC_BOX;
+-	return readl(box + 16) == IFC_V2 ? box : NULL;
++	return readl(box + 16) == IFC_V3 ? box : NULL;
++}
++
++static bool ifc_observe_only(const struct airoha_ifc *ifc)
++{
++	return ifc->tcp && !ifc->bounded;
+ }
+ 
+ static void ifc_publish(struct airoha_ifc *ifc, u32 __iomem *box, u32 epoch, u32 *w)
+@@ -3881,7 +3888,7 @@
+ 		ifc->seq = 2;
+ 	writel(ifc->seq - 1, box);
+ 	wmb();
+-	writel(IFC_V2, box + 1);
++	writel(ifc->bounded ? IFC_TCP : IFC_UDP, box + 1);
+ 	writel(epoch, box + 2);
+ 	if (epoch && ifc->automatic) {
+ 		struct ifc_binding *b = &ifc->pair[ifc->direction];
+@@ -3967,7 +3974,7 @@
+ 	box = ifc_box(ifc);
+ 	if (time_after_eq(jiffies, ifc->expires)) {
+ 		ifc_stop(ifc);
+-	} else if (!box || (!ifc->tcp && ifc->samples && readl(box + 17) != ifc->seq) ||
++	} else if (!box || (!ifc_observe_only(ifc) && ifc->samples && readl(box + 17) != ifc->seq) ||
+ 		   airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1) ||
+ 		   ifc_page(eth, 3, IFC_GROUP, 0, false, w, 4)) {
+ 		ifc->failures++;
+@@ -4003,19 +4010,22 @@
+ 		}
+ 		spin_lock_bh(&ppe_lock);
+ 		if (ifc->automatic && (!ifc_current(ifc) ||
+-				       (!ifc->tcp && ifc->samples && !ifc->permit))) {
++				       (!ifc_observe_only(ifc) && ifc->samples && !ifc->permit))) {
+ 			spin_unlock_bh(&ppe_lock);
+ 			goto reject;
+ 		}
+ 		w[3] &= 0xffffff;
+-		/* TCP headers and pure ACKs need independent calibration. Keep
+-		 * raw counts local and never grant the UDP policy permission.
++		/* Keep 5/6 as raw calibration controls. Commands 7/8 publish
++		 * a distinct TCP sample, with the same revocation as UDP.
+ 		 */
+ 		if (ifc->tcp) {
+ 			memcpy(ifc->raw, w, sizeof(ifc->raw));
+ 			ifc->raw_ms = ktime_to_ms(ktime_get());
+-		} else {
++		}
++		if (!ifc_observe_only(ifc)) {
+ 			ifc_publish(ifc, box, ifc->epoch, w);
++			if (ifc->bounded)
++				ifc->raw_ms = readl(box + 3);
+ 		}
+ 		spin_unlock_bh(&ppe_lock);
+ 		ifc->samples++;
+@@ -4097,7 +4107,7 @@
+ 	mutex_lock(&flow_offload_mutex);
+ 	if (ifc->stopping || ifc->isolated)
+ 		err = -EIO;
+-	else if (value > 6)
++	else if (value > 8)
+ 		err = -EINVAL;
+ 	else if (!value) {
+ 		ifc->arming = false;
+@@ -4108,6 +4118,7 @@
+ 	} else {
+ 		ifc->automatic = value > 2;
+ 		ifc->tcp = value > 4;
++		ifc->bounded = value > 6;
+ 		ifc->direction = (value - 1) & 1;
+ 		ifc->samples = 0;
+ 		ifc->migrated = false;
+@@ -4138,18 +4149,19 @@
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 	box = ifc_box(ifc);
+-	if (!ifc->tcp && ifc->active && ifc->samples && box) {
++	if (!ifc_observe_only(ifc) && ifc->active && ifc->samples && box) {
+ 		ack = readl(box + 17);
+ 		kbps = readl(box + 18);
+ 		decision = readl(box + 19);
+ 		if (ack != ifc->seq || ack != readl(box + 17))
+ 			kbps = decision = 0;
+ 	}
+-	seq_printf(s, "ready=%u active=%u isolated=%u epoch=%u samples=%u failures=%u seq=%u ack=%u kbps=%u decision=%u automatic=%u direction=%u arming=%u migrated=%u rejected=%u qid=%u tcp=%u",
++	seq_printf(s, "ready=%u active=%u isolated=%u epoch=%u samples=%u failures=%u seq=%u ack=%u kbps=%u decision=%u automatic=%u direction=%u arming=%u migrated=%u rejected=%u qid=%u tcp=%u bounded=%u",
+ 		   !!box, ifc->active, ifc->isolated, ifc->epoch, ifc->samples,
+ 		   ifc->failures, ifc->seq, ack, kbps, decision, ifc->automatic,
+ 		   ifc->direction, ifc->arming, ifc->migrated, ifc->rejected,
+-		   ifc->automatic && ifc->active ? ifc->pair[ifc->direction].qid : 0, ifc->tcp);
++		   ifc->automatic && ifc->active ? ifc->pair[ifc->direction].qid : 0,
++		   ifc->tcp, ifc->bounded);
+ 	if (ifc->tcp && ifc->active && ifc->samples)
+ 		seq_printf(s, " ms=%u blo=%u bhi=%u plo=%u phi=%u", ifc->raw_ms,
+ 			   ifc->raw[0], ifc->raw[1], ifc->raw[2], ifc->raw[3]);

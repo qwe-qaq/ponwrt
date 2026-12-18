@@ -1,0 +1,171 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: optionally keep ECN traffic on the software flowtable
+
+IB2 cannot follow per-packet ECN changes. Check the directional tuple and
+DS field before retiring a binding and leave ECN traffic to the software
+flowtable when requested. Keep the hardware default and DSCP learning.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -804,6 +804,7 @@ struct airoha_ppe {
+ 
+ 	struct dentry *debugfs_dir;
+ 	bool hw_initialized;
++	bool preserve_ecn;
+ 
+ 	u32 audit_dpi_mode;
+ 	u32 audit_dpi_epoch;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1754,8 +1754,8 @@ static bool airoha_ppe_fin_data_skb(stru
+  * already pulled the MAC header, whereas mt76 passes a complete frame.
+  * IB2 is constant for the binding. Never latch ECN from a single packet.
+  */
+-static void airoha_ppe_bind_dscp(struct sk_buff *skb,
+-				 struct airoha_foe_entry *entry, bool rx_wlan)
++static u32 *airoha_ppe_bind_dscp(struct sk_buff *skb, struct airoha_foe_entry *entry,
++				 bool rx_wlan, u8 *ds)
+ {
+ 	unsigned int off = rx_wlan ? ETH_HLEN : 0;
+ 	u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
+@@ -1763,7 +1763,6 @@ static void airoha_ppe_bind_dscp(struct
+ 	__be16 ports[2];
+ 	u16 sport, dport;
+ 	u32 *ib2;
+-	u8 ds;
+ 
+ 	if (type == PPE_PKT_TYPE_IPV4_HNAPT) {
+ 		struct iphdr buf, *ip;
+@@ -1773,38 +1772,37 @@ static void airoha_ppe_bind_dscp(struct
+ 		    ip->protocol != proto ||
+ 		    ntohl(ip->saddr) != entry->ipv4.orig_tuple.src_ip ||
+ 		    ntohl(ip->daddr) != entry->ipv4.orig_tuple.dest_ip)
+-			return;
++			return NULL;
+ 		off += ip->ihl * 4;
+ 		sport = entry->ipv4.orig_tuple.src_port;
+ 		dport = entry->ipv4.orig_tuple.dest_port;
+ 		ib2 = &entry->ipv4.ib2;
+-		ds = ip->tos;
++		*ds = ip->tos;
+ 	} else if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
+ 		struct ipv6hdr buf, *ip;
+ 		int i;
+ 
+ 		ip = skb_header_pointer(skb, off, sizeof(buf), &buf);
+ 		if (!ip || ip->version != 6 || ip->nexthdr != proto)
+-			return;
++			return NULL;
+ 		for (i = 0; i < 4; i++)
+ 			if (ntohl(ip->saddr.s6_addr32[i]) != entry->ipv6.src_ip[i] ||
+ 			    ntohl(ip->daddr.s6_addr32[i]) != entry->ipv6.dest_ip[i])
+-				return;
++				return NULL;
+ 		off += sizeof(*ip);
+ 		sport = entry->ipv6.src_port;
+ 		dport = entry->ipv6.dest_port;
+ 		ib2 = &entry->ipv6.ib2;
+-		ds = ipv6_get_dsfield(ip);
++		*ds = ipv6_get_dsfield(ip);
+ 	} else {
+-		return;
++		return NULL;
+ 	}
+ 
+ 	if (skb_copy_bits(skb, off, ports, sizeof(ports)) ||
+ 	    ntohs(ports[0]) != sport || ntohs(ports[1]) != dport)
+-		return;
++		return NULL;
+ 
+-	*ib2 = (*ib2 & ~AIROHA_FOE_IB2_DSCP) |
+-	       FIELD_PREP(AIROHA_FOE_IB2_DSCP, ds & INET_DSCP_MASK);
++	return ib2;
+ }
+ 
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1843,6 +1841,8 @@ static void airoha_ppe_foe_insert_entry(
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
+ 		bool sampled = false, verify_l2 = false;
++		u32 *ib2 = NULL;
++		u8 ds;
+ 
+ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+ 			if (fin_relearn)
+@@ -1861,6 +1861,13 @@ static void airoha_ppe_foe_insert_entry(
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
++		if (airoha_is_7581(ppe->eth)) {
++			ib2 = airoha_ppe_bind_dscp(skb, &e->data, rx_wlan, &ds);
++			if (ib2 && READ_ONCE(ppe->preserve_ecn) &&
++			    (ds & INET_ECN_MASK) != INET_ECN_NOT_ECT)
++				goto unlock;
++		}
++
+ 		if (airoha_is_7581(ppe->eth) && e->type == FLOW_TYPE_L4 &&
+ 		    e->hash != 0xffff && e->hash != hash) {
+ 			u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
+@@ -1876,8 +1883,9 @@ static void airoha_ppe_foe_insert_entry(
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					 AIROHA_FOE_STATE_BIND);
+-		if (airoha_is_7581(ppe->eth))
+-			airoha_ppe_bind_dscp(skb, &e->data, rx_wlan);
++		if (ib2)
++			*ib2 = (*ib2 & ~AIROHA_FOE_IB2_DSCP) |
++			       FIELD_PREP(AIROHA_FOE_IB2_DSCP, ds & INET_DSCP_MASK);
+ 		/* A timed-out SRAM write may still complete. Keep its owner
+ 		 * for teardown, but do not continue processing this packet.
+ 		 */
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -349,6 +349,38 @@ static const struct file_operations airo
+ 	.write = airoha_ppe_debugfs_bind_rate_write,
+ };
+ 
++static ssize_t preserve_ecn_read(struct file *file, char __user *buf,
++				 size_t count, loff_t *pos)
++{
++	struct airoha_ppe *ppe = file->private_data;
++	const char *value = READ_ONCE(ppe->preserve_ecn) ? "1\n" : "0\n";
++
++	return simple_read_from_buffer(buf, count, pos, value, 2);
++}
++
++static ssize_t preserve_ecn_write(struct file *file, const char __user *buf,
++				  size_t count, loff_t *pos)
++{
++	struct airoha_ppe *ppe = file->private_data;
++	char value[2];
++
++	if (!count || count > sizeof(value))
++		return -EINVAL;
++	if (copy_from_user(value, buf, count))
++		return -EFAULT;
++	if ((count == 2 && value[1] != '\n') || (value[0] != '0' && value[0] != '1'))
++		return -EINVAL;
++	WRITE_ONCE(ppe->preserve_ecn, value[0] == '1');
++	return count;
++}
++
++static const struct file_operations preserve_ecn_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = preserve_ecn_read,
++	.write = preserve_ecn_write,
++};
++
+ static int airoha_ppe_debugfs_audit_dpi_show(struct seq_file *m, void *private)
+ {
+ 	struct airoha_ppe *ppe = m->private;
+@@ -442,6 +474,8 @@ int airoha_ppe_debugfs_init(struct airoh
+ 			    &airoha_ppe_debugfs_bind_rate_fops);
+ 	debugfs_create_file("audit_dpi_mode", 0644, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_audit_dpi_fops);
++	debugfs_create_file("preserve_ecn", 0644, ppe->debugfs_dir, ppe,
++			    &preserve_ecn_fops);
+ 	debugfs_create_file("sqm_qos", 0644, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_sqm_qos_fops);
+ 	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,

@@ -1,0 +1,159 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: preserve completed DPI sampling on FOE migration
+
+Keep the cleared DPI bit when a verified live binding moves to a new
+hash under the same audit mode epoch. Start fresh on slot reuse, mode
+changes and ordinary learning.
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -581,6 +581,7 @@
+ 
+ 	struct hlist_node l2_subflow_node; /* PPE L2 subflow entry */
+ 	u32 hash;
++	u32 dpi_epoch;
+ 	u64 slot_gen;
+ 
+ 	struct airoha_foe_stats64 stats;
+@@ -805,6 +806,7 @@
+ 	bool hw_initialized;
+ 
+ 	u32 audit_dpi_mode;
++	u32 audit_dpi_epoch;
+ 	u32 audit_saved_cdm1_qsel6;
+ 	u32 audit_saved_cdm2_qsel6;
+ 	bool audit_qsel_saved;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1328,7 +1328,7 @@
+ 
+ static int airoha_ppe_foe_write_entry(struct airoha_ppe *ppe,
+ 				      struct airoha_foe_entry *e,
+-				      u32 hash, bool rx_wlan)
++				      u32 hash, bool rx_wlan, bool sampled)
+ {
+ 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+ 	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
+@@ -1341,7 +1341,7 @@
+ 		return -ENODEV;
+ 
+ 	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
+-	if (airoha_ppe_should_mark_dpi(ppe, e))
++	if (!sampled && airoha_ppe_should_mark_dpi(ppe, e))
+ 		hwe->ipv4.data |= AIROHA_FOE_DPI;
+ 	wmb();
+ 
+@@ -1365,14 +1365,14 @@
+ 
+ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 				       struct airoha_foe_entry *entry,
+-				       u32 hash, bool rx_wlan)
++				       u32 hash, bool rx_wlan, bool sampled)
+ {
+ 	struct airoha_ppe_slot *slot = &ppe->slots[hash];
+ 	int err;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+ 	airoha_intra_evict(ppe, hash);
+-	err = airoha_ppe_foe_write_entry(ppe, entry, hash, rx_wlan);
++	err = airoha_ppe_foe_write_entry(ppe, entry, hash, rx_wlan, sampled);
+ 	slot->owner = AIROHA_PPE_SLOT_OWNER_NF;
+ 	slot->generation++;
+ 	slot->intra = NULL;
+@@ -1383,7 +1383,8 @@
+  * only our previous binding, keeping the software flow for relearning.
+  */
+ static int airoha_ppe_retire_binding(struct airoha_ppe *ppe,
+-				     struct airoha_flow_table_entry *e)
++				     struct airoha_flow_table_entry *e,
++				     bool *sampled)
+ {
+ 	struct airoha_ppe_slot *slot = &ppe->slots[e->hash];
+ 	struct airoha_foe_entry *old, invalid;
+@@ -1400,8 +1401,11 @@
+ 	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, old->ib1) ==
+ 	    AIROHA_FOE_STATE_BIND && airoha_ppe_foe_compare_entry(e, old)) {
+ 		invalid = *old;
++		*sampled = e->dpi_epoch == ppe->audit_dpi_epoch &&
++			   !(invalid.ipv4.data & AIROHA_FOE_DPI);
+ 		invalid.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+-		err = airoha_ppe_foe_write_entry(ppe, &invalid, e->hash, false);
++		err = airoha_ppe_foe_write_entry(ppe, &invalid, e->hash,
++						 false, false);
+ 		if (err)
+ 			return err;
+ 	}
+@@ -1428,7 +1432,8 @@
+ 			e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 			e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 						  AIROHA_FOE_STATE_INVALID);
+-			airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
++			airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash,
++						    false, false);
+ 		}
+ 		ppe->slots[e->hash].owner = AIROHA_PPE_SLOT_OWNER_NONE;
+ 		ppe->slots[e->hash].generation++;
+@@ -1559,7 +1564,7 @@
+ 
+ 	hwe.bridge.data = e->data.bridge.data;
+ commit:
+-	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan, false);
+ 	f->slot_gen = ppe->slots[hash].generation;
+ 	f->data = hwe;
+ 
+@@ -1662,6 +1667,8 @@
+ 
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
++		bool sampled = false;
++
+ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+ 			if (fin_relearn)
+ 				continue;
+@@ -1686,7 +1693,7 @@
+ 
+ 			if ((type == PPE_PKT_TYPE_IPV4_HNAPT ||
+ 			     type == PPE_PKT_TYPE_IPV6_ROUTE_5T) &&
+-			    airoha_ppe_retire_binding(ppe, e))
++			    airoha_ppe_retire_binding(ppe, e, &sampled))
+ 				goto unlock;
+ 		}
+ 
+@@ -1699,7 +1706,8 @@
+ 		 * for teardown, but do not continue processing this packet.
+ 		 */
+ 		commit_done = !airoha_ppe_foe_commit_entry(ppe, &e->data,
+-							   hash, rx_wlan);
++							   hash, rx_wlan, sampled);
++		e->dpi_epoch = ppe->audit_dpi_epoch;
+ 		e->hash = hash;
+ 		e->slot_gen = ppe->slots[hash].generation;
+ 		if (!commit_done)
+@@ -2217,7 +2225,7 @@
+ 		if (airoha_intra_tuple(flow, dir, entry)) {
+ 			invalid = *entry;
+ 			invalid.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+-			if (airoha_ppe_foe_write_entry(ppe, &invalid, hash, true)) {
++			if (airoha_ppe_foe_write_entry(ppe, &invalid, hash, true, false)) {
+ 				ppe->intra_hw_errors++;
+ 				complete = false;
+ 				continue;
+@@ -2534,7 +2542,7 @@
+ 	slot->intra = flow;
+ 	flow->slot_gen[dir] = slot->generation;
+ 	flow->slot[dir] = hash;
+-	if (airoha_ppe_foe_write_entry(ppe, &binding, hash, true))
++	if (airoha_ppe_foe_write_entry(ppe, &binding, hash, true, false))
+ 		goto hw_error;
+ 	flow->ib1[dir] = binding.ib1;
+ 	flow->active_jiffies = jiffies;
+@@ -3734,6 +3742,8 @@
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	prev = READ_ONCE(ppe->audit_dpi_mode);
++	if (prev != mode)
++		ppe->audit_dpi_epoch++;
+ 	if (mode != AIROHA_PPE_AUDIT_DPI_OFF) {
+ 		if (!ppe->audit_qsel_saved) {
+ 			ppe->audit_saved_cdm1_qsel6 =

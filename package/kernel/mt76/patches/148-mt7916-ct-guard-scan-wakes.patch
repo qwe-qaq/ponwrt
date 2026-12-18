@@ -1,0 +1,123 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: mt7916: guard busy CT stations across short scan wakes
+
+During a scan the station can briefly signal awake, then go off channel
+before the hardware finishes a queued burst. Keep the station's data on
+its own TXQs across these brief wakes. Only arm after a busy interval on
+the CT secondary radio. Recheck the deadline under the event lock and
+use the normal mt76 wake path to reschedule all TIDs.
+
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -150,2 +150,11 @@
+ 	spinlock_t m4_lock;
++	spinlock_t wake_lock;
++	struct timer_list wake_timer;
++	unsigned long wake_until;
++	unsigned long busy_until;
++	unsigned long burst_start;
++	u16 burst_count;
++	bool guard_enabled;
++	bool wake_pending;
++	bool wake_asleep;
+ 	struct timer_list m4_timer;
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -4,2 +4,3 @@
+ #include <linux/etherdevice.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -803,2 +804,20 @@
++static void mt7915_wake_timeout(struct timer_list *timer)
++{
++	struct mt7915_sta *msta = timer_container_of(msta, timer, wake_timer);
++	struct mt7915_dev *dev = msta->vif->phy->dev;
++	struct mt76_wcid *wcid = &msta->wcid;
++
++	spin_lock_bh(&msta->wake_lock);
++	if (msta->wake_pending && time_after_eq(jiffies, msta->wake_until)) {
++		msta->wake_pending = false;
++		clear_bit(MT_WCID_FLAG_TX_HOLD, &wcid->flags);
++		rcu_read_lock();
++		if (mt76_wcid_ptr(dev, wcid->idx) == wcid)
++			mt76_sta_ps_transition(&dev->mt76, wcid, msta->wake_asleep);
++		rcu_read_unlock();
++	}
++	spin_unlock_bh(&msta->wake_lock);
++}
++
+ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 		       struct ieee80211_sta *sta)
+@@ -829,2 +848,10 @@
+ 	mt7915_m4_init(msta);
++	spin_lock_init(&msta->wake_lock);
++	timer_setup(&msta->wake_timer, mt7915_wake_timeout, 0);
++	msta->guard_enabled = ext_phy && vif->type == NL80211_IFTYPE_AP &&
++		of_machine_is_compatible("fiberhome,hg5585f-ct");
++	msta->wake_pending = false;
++	msta->busy_until = jiffies;
++	msta->burst_start = jiffies;
++	msta->burst_count = 0;
+ 	INIT_LIST_HEAD(&msta->rc_list);
+@@ -963,2 +990,3 @@
++	timer_shutdown_sync(&msta->wake_timer);
+ 	timer_shutdown_sync(&msta->m4_timer);
+ 	mt7915_m4_clear(msta);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -780,3 +780,13 @@
+ 		msta = (struct mt7915_sta *)sta->drv_priv;
++		if (msta->guard_enabled && qid == MT_TXQ_BE) {
++			unsigned long now = jiffies;
++
++			if (time_after_eq(now, msta->burst_start + msecs_to_jiffies(20))) {
++				msta->burst_start = now;
++				msta->burst_count = 0;
++			}
++			if (++msta->burst_count == 32)
++				WRITE_ONCE(msta->busy_until, now + HZ);
++		}
+ 
+ 		if (time_after(jiffies, msta->jiffies + HZ / 4)) {
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -410,2 +410,6 @@
++static unsigned int wake_guard = 80;
++module_param(wake_guard, uint, 0644);
++MODULE_PARM_DESC(wake_guard, "CT busy 5 GHz wake guard in ms (0 off, 100 max)");
++
+ static void
+ mt7915_mcu_rx_ps_sync(struct mt7915_dev *dev, struct sk_buff *skb)
+@@ -414,2 +418,4 @@
+ 	struct mt76_wcid *wcid;
++	struct mt7915_sta *msta;
++	unsigned int delay = min(READ_ONCE(wake_guard), 100U);
+ 	u16 wcid_idx;
+@@ -422,2 +428,27 @@
++	msta = container_of(wcid, struct mt7915_sta, wcid);
++	if (msta->guard_enabled) {
++		unsigned long limit = READ_ONCE(msta->busy_until);
++		unsigned long now = jiffies;
++		unsigned long deadline = now + msecs_to_jiffies(delay);
++
++		spin_lock_bh(&msta->wake_lock);
++		if (delay && time_before(now, limit)) {
++			set_bit(MT_WCID_FLAG_TX_HOLD, &wcid->flags);
++			clear_bit(MT_WCID_FLAG_PS, &wcid->flags);
++			msta->wake_asleep = !!p->ps_bit;
++			if (p->ps_bit)
++				deadline = now + msecs_to_jiffies(250);
++			msta->wake_until = time_before(deadline, limit) ? deadline : limit;
++			msta->wake_pending = true;
++			mod_timer(&msta->wake_timer, msta->wake_until);
++		} else {
++			msta->wake_pending = false;
++			clear_bit(MT_WCID_FLAG_TX_HOLD, &wcid->flags);
++			mt76_sta_ps_transition(&dev->mt76, wcid, !!p->ps_bit);
++		}
++		spin_unlock_bh(&msta->wake_lock);
++		return;
++	}
++
+ 	mt76_sta_ps_transition(&dev->mt76, wcid, !!p->ps_bit);
+ }

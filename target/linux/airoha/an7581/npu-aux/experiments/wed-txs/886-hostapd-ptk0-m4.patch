@@ -1,0 +1,137 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] hostapd: bind MT7916 pending RX to the current PSK rekey M3
+
+Pass only the RX TK and SHA256 of the exact expected EAPOL PDU (including
+its MIC). The KCK stays in hostapd. A driver notification goes through
+the normal EAPOL replay and MIC checks and the normal key installation.
+
+--- a/src/drivers/driver.h
++++ b/src/drivers/driver.h
+@@ -2655,2 +2655,5 @@
+ #define WPA_DRIVER_FLAGS2_AP_NEG_TTLM		0x0000080000000000ULL
++#define WPA_DRIVER_FLAGS2_PTK0_M4		0x0000100000000000ULL
++#define MT7916_M4_VENDOR 0x000ce7
++#define MT7916_M4_CMD 0x50544b01
+ 	u64 flags2;
+--- a/src/drivers/driver_nl80211_capa.c
++++ b/src/drivers/driver_nl80211_capa.c
+@@ -1487,2 +1487,5 @@
+ 			vinfo = nla_data(nl);
++			if (vinfo->vendor_id == MT7916_M4_VENDOR &&
++			    vinfo->subcmd == MT7916_M4_CMD)
++				capa->flags2 |= WPA_DRIVER_FLAGS2_PTK0_M4;
+ 			if (vinfo->vendor_id == OUI_QCA) {
+--- a/src/ap/wpa_auth.h
++++ b/src/ap/wpa_auth.h
+@@ -454,2 +454,4 @@
+ 	bool (*first_sta_seen_mbssid)(void *ctx, int vlan_id);
++	int (*pending_m4)(void *ctx, const u8 *addr, const u8 *tk,
++			  const u8 *digest);
+ };
+--- a/src/ap/wpa_auth_i.h
++++ b/src/ap/wpa_auth_i.h
+@@ -198,2 +198,3 @@
+ 	unsigned int sae_pw_id_counter;
++	bool pending_m4;
+ };
+--- a/src/ap/wpa_auth_glue.c
++++ b/src/ap/wpa_auth_glue.c
+@@ -1831,2 +1831,21 @@
++static int hostapd_pending_m4(void *ctx, const u8 *addr, const u8 *tk,
++			      const u8 *digest)
++{
++	u8 request[ETH_ALEN + 16 + 32];
++	int ret;
++
++	os_memcpy(request, addr, ETH_ALEN);
++	if (tk) {
++		os_memcpy(request + ETH_ALEN, tk, 16);
++		os_memcpy(request + ETH_ALEN + 16, digest, 32);
++	}
++	ret = hostapd_drv_vendor_cmd(ctx, MT7916_M4_VENDOR, MT7916_M4_CMD,
++				     request, tk ? sizeof(request) : ETH_ALEN,
++				     NESTED_ATTR_NOT_USED, NULL);
++	forced_memzero(request, sizeof(request));
++	return ret;
++}
++
++
+ int hostapd_setup_wpa(struct hostapd_data *hapd)
+ {
+@@ -1889,2 +1908,3 @@
+ 		.first_sta_seen_mbssid = hostapd_first_sta_seen_mbssid,
++		.pending_m4 = hostapd_pending_m4,
+ 	};
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -1228,2 +1228,14 @@
++static void wpa_clear_pending_m4(struct wpa_state_machine *sm)
++{
++	struct wpa_authenticator *auth = sm->wpa_auth;
++
++	if (!sm->pending_m4)
++		return;
++	sm->pending_m4 = false;
++	if (auth->cb->pending_m4)
++		auth->cb->pending_m4(auth->cb_ctx, sm->addr, NULL, NULL);
++}
++
++
+ void wpa_auth_sta_deinit(struct wpa_state_machine *sm)
+ {
+@@ -1234,2 +1246,3 @@
+ 
++	wpa_clear_pending_m4(sm);
+ 	wpa_auth = sm->wpa_auth;
+@@ -2113,2 +2126,3 @@
+ 	struct wpa_state_machine *sm = timeout_ctx;
++	wpa_clear_pending_m4(sm);
+ 
+@@ -2129,2 +2143,36 @@
++static void wpa_arm_pending_m4(struct wpa_state_machine *sm, const u8 *replay)
++{
++	struct wpa_authenticator *auth = sm->wpa_auth;
++	u8 pdu[99] = { 2, IEEE802_1X_TYPE_EAPOL_KEY, 0, 95,
++		       EAPOL_KEY_TYPE_RSN, 3, 10 };
++	const u8 *input = pdu;
++	const size_t len = sizeof(pdu);
++	u8 digest[32];
++	u64 flags, flags2;
++
++	if (!sm->pairwise_set || sm->use_ext_key_id || sm->keyidx_active ||
++	    sm->wpa != WPA_VERSION_WPA2 || sm->wpa_key_mgmt != WPA_KEY_MGMT_PSK ||
++	    sm->pairwise != WPA_CIPHER_CCMP || !sm->PTK_valid ||
++	    sm->PTK.tk_len != 16 || sm->PTK.kck_len != 16 ||
++	    !auth->cb->pending_m4 || wpa_auth_get_drv_flags(auth, &flags, &flags2) ||
++	    !(flags2 & WPA_DRIVER_FLAGS2_PTK0_M4) ||
++	    !(flags2 & WPA_DRIVER_FLAGS2_CONTROL_PORT_RX))
++		return;
++
++	wpa_clear_pending_m4(sm);
++	os_memcpy(pdu + 9, replay, WPA_REPLAY_COUNTER_LEN);
++	if (wpa_eapol_key_mic(sm->PTK.kck, sm->PTK.kck_len,
++			      sm->wpa_key_mgmt, sm->PTK.hash_alg,
++			      WPA_KEY_INFO_TYPE_HMAC_SHA1_AES,
++			      pdu, sizeof(pdu), pdu + 81) == 0 &&
++	    sha256_vector(1, &input, &len, digest) == 0 &&
++	    auth->cb->pending_m4(auth->cb_ctx, sm->addr, sm->PTK.tk,
++				 digest) == 0)
++		sm->pending_m4 = true;
++	forced_memzero(pdu, sizeof(pdu));
++	forced_memzero(digest, sizeof(digest));
++}
++
++
+ void __wpa_send_eapol(struct wpa_authenticator *wpa_auth,
+ 		      struct wpa_state_machine *sm, int key_info,
+@@ -2347,2 +2395,5 @@
+ 	wpa_auth_set_eapol(wpa_auth, sm->addr, WPA_EAPOL_inc_EapolFramesTx, 1);
++	if (pairwise && (key_info & WPA_KEY_INFO_INSTALL) &&
++	    sm->wpa_ptk_state == WPA_PTK_PTKINITNEGOTIATING)
++		wpa_arm_pending_m4(sm, key->replay_counter);
+ 	wpa_hexdump(MSG_DEBUG, "Send EAPOL-Key msg", hdr, len);
+@@ -6492,2 +6543,4 @@
+ 		SM_STEP_RUN(WPA_PTK);
++		if (sm->wpa_ptk_state != WPA_PTK_PTKINITNEGOTIATING)
++			wpa_clear_pending_m4(sm);
+ 		if (sm->pending_deinit)

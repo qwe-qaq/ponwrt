@@ -1,0 +1,568 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: coordinate two directional CT IFC leases
+
+Keep commands 1-8 and use 9-12 for pairs of UDP or TCP flows on the
+wired CT test path. Save both rows before enabling IFC, validate each
+migration and mailbox, and revoke permissions before restoring the
+shared configuration. Reject ambiguous pairs and changed generations.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3688,6 +3688,8 @@
+ #define IFC_BOX 0x61d000
+ #define IFC_ROW 50
+ #define IFC_GROUP 30
++#define IFC_CAPACITY 2
++#define IFC_STRIDE 128
+ 
+ struct ifc_row {
+ 	u32 tcam[2][9][2], action[3][3];
+@@ -3700,6 +3702,8 @@
+ };
+ 
+ struct airoha_ifc {
++	/* The first element owns the common work item, CFG and lifetime. */
++	u32 index, count;
+ 	struct ifc_binding pair[2];
+ 	u32 __iomem *permit;
+ 	u32 policy_gen, dpi_epoch, direction, retries, rejected;
+@@ -3721,7 +3725,11 @@
+ 	struct airoha_ifc *ifc = ppe->ifc;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+-	if (ifc && ifc->permit && (hash == ifc->pair[0].slot || hash == ifc->pair[1].slot)) {
++	if (!ifc)
++		return;
++	for (int i = 0; i < IFC_CAPACITY; i++, ifc++) {
++		if (!ifc->permit || (hash != ifc->pair[0].slot && hash != ifc->pair[1].slot))
++			continue;
+ 		writel(0, ifc->permit);
+ 		wmb();
+ 		ifc->permit = NULL;
+@@ -3742,16 +3750,15 @@
+ 	       !memcmp(&a->nat, &b->nat, sizeof(a->nat));
+ }
+ 
+-/* Scope the first automatic trial to the wired lab endpoints. Ports are
+- * discovered from the live NAT pair, including a translated source port.
+- * Multiple candidates are ambiguous in this single-group experiment.
++/* Match a complete set of CT NAT pairs before making any rule visible.
++ * Sort by LAN port so slot migration cannot exchange the two leases.
+  */
+-static int ifc_find_pair(struct airoha_ifc *ifc, struct ifc_binding pair[2])
++static int ifc_find_pairs(struct airoha_ifc *ifc, struct ifc_binding pair[][2])
+ {
+ 	struct airoha_ppe *ppe = ifc->ppe;
+ 	u32 total = airoha_ppe_get_total_num_entries(ppe);
+ 	u32 sram = airoha_ppe_get_total_sram_num_entries(ppe);
+-	u32 found = 0, i;
++	u32 found[2] = {}, i, j;
+ 
+ 	for (i = 0; i < total; i++) {
+ 		struct airoha_foe_entry *e = ppe->foe + i * sizeof(*e);
+@@ -3785,25 +3792,37 @@
+ 			spin_unlock_bh(&ppe_lock);
+ 			continue;
+ 		}
+-		if (i >= sram || (found & BIT(d)) || !ppe->slots[i].generation ||
++		if (i >= sram || found[d] >= ifc->count || !ppe->slots[i].generation ||
+ 		    (e->ib1 & AIROHA_FOE_IB1_BIND_PPPOE) || (e->ipv4.data & AIROHA_FOE_DPI) ||
+ 		    FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, e->ipv4.ib2) == 3 ||
+ 		    FIELD_GET(AIROHA_FOE_IB2_DSCP, e->ipv4.ib2)) {
+ 			spin_unlock_bh(&ppe_lock);
+ 			return -EAGAIN;
+ 		}
+-		pair[d].slot = i;
+-		pair[d].generation = ppe->slots[i].generation;
+-		pair[d].orig = *t;
+-		pair[d].nat = e->ipv4.new_tuple;
+-		pair[d].stamp = FIELD_GET(AIROHA_FOE_IB1_BIND_TIMESTAMP, e->ib1);
+-		pair[d].qid = FIELD_GET(AIROHA_FOE_QID, e->ipv4.data);
+-		found |= BIT(d);
++		j = found[d]++;
++		pair[j][d].slot = i;
++		pair[j][d].generation = ppe->slots[i].generation;
++		pair[j][d].orig = *t;
++		pair[j][d].nat = e->ipv4.new_tuple;
++		pair[j][d].stamp = FIELD_GET(AIROHA_FOE_IB1_BIND_TIMESTAMP, e->ib1);
++		pair[j][d].qid = FIELD_GET(AIROHA_FOE_QID, e->ipv4.data);
+ 		spin_unlock_bh(&ppe_lock);
+ 	}
+-	if (found != 3 || !ifc_reverse(&pair[0].orig, &pair[1].nat) ||
+-	    !ifc_reverse(&pair[0].nat, &pair[1].orig))
++	if (found[0] != ifc->count || found[1] != ifc->count)
+ 		return -ENOENT;
++	if (ifc->count == 2) {
++		if (pair[0][0].orig.ports == pair[1][0].orig.ports ||
++		    pair[0][1].orig.ports == pair[1][1].orig.ports)
++			return -EAGAIN;
++		if (pair[0][0].orig.ports > pair[1][0].orig.ports)
++			swap(pair[0][0], pair[1][0]);
++		if (!ifc_reverse(&pair[0][0].orig, &pair[0][1].nat))
++			swap(pair[0][1], pair[1][1]);
++	}
++	for (i = 0; i < ifc->count; i++)
++		if (!ifc_reverse(&pair[i][0].orig, &pair[i][1].nat) ||
++		    !ifc_reverse(&pair[i][0].nat, &pair[i][1].orig))
++			return -ENOENT;
+ 	return 0;
+ }
+ 
+@@ -3844,20 +3863,20 @@
+ 
+ enum ifc_op { IFC_SAVE, IFC_INSTALL, IFC_RESTORE };
+ 
+-static int ifc_transfer(struct airoha_eth *eth, struct ifc_row *row, enum ifc_op op)
++static int ifc_transfer(struct airoha_eth *eth, u32 index, struct ifc_row *row, enum ifc_op op)
+ {
+ 	static const int sizes[] = { 2, 3, 1 };
+ 	int b, p, err;
+ 
+ 	for (b = 0; b < (op == IFC_INSTALL ? 1 : 2); b++)
+ 		for (p = 0; p < 9; p++) {
+-			err = ifc_page(eth, b, IFC_ROW, p, op != IFC_SAVE,
++			err = ifc_page(eth, b, IFC_ROW + index, p, op != IFC_SAVE,
+ 				       row->tcam[b][p], 2);
+ 			if (err)
+ 				return err;
+ 		}
+ 	for (p = 0; p < 3; p++) {
+-		err = ifc_page(eth, 2, IFC_ROW, p, op != IFC_SAVE,
++		err = ifc_page(eth, 2, IFC_ROW + index, p, op != IFC_SAVE,
+ 			       row->action[p], sizes[p]);
+ 		if (err)
+ 			return err;
+@@ -3872,9 +3891,9 @@
+ 
+ 	npu = rcu_dereference_protected(ifc->ppe->audit_npu,
+ 					lockdep_is_held(&flow_offload_mutex));
+-	if (!npu || !npu->binary_base || npu->binary_size < IFC_BOX + 80)
++	if (!npu || !npu->binary_base || npu->binary_size < IFC_BOX + ifc->index * IFC_STRIDE + 80)
+ 		return NULL;
+-	box = npu->binary_base + IFC_BOX;
++	box = npu->binary_base + IFC_BOX + ifc->index * IFC_STRIDE;
+ 	return readl(box + 16) == IFC_V3 ? box : NULL;
+ }
+ 
+@@ -3925,129 +3944,203 @@
+ static int ifc_stop(struct airoha_ifc *ifc)
+ {
+ 	struct airoha_eth *eth = ifc->ppe->eth;
+-	struct ifc_row check = {};
+-	u32 __iomem *box = ifc_box(ifc);
++	bool failed = false;
++	int i;
+ 
+ 	spin_lock_bh(&ppe_lock);
+-	if (ifc->permit)
+-		writel(0, ifc->permit);
+-	ifc->permit = NULL;
++	for (i = 0; i < ifc->count; i++) {
++		if (ifc[i].permit)
++			writel(0, ifc[i].permit);
++		ifc[i].permit = NULL;
++	}
++	wmb();
+ 	spin_unlock_bh(&ppe_lock);
+ 	ifc->active = false;
+-	if (box)
+-		ifc_publish(ifc, box, 0, NULL);
++	for (i = 0; i < ifc->count; i++) {
++		u32 __iomem *box = ifc_box(&ifc[i]);
++
++		if (box)
++			ifc_publish(&ifc[i], box, 0, NULL);
++	}
+ 	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg);
+-	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != ifc->cfg ||
+-	    ifc_transfer(eth, &ifc->saved, IFC_RESTORE) ||
+-	    ifc_transfer(eth, &check, IFC_SAVE) ||
+-	    memcmp(&check, &ifc->saved, sizeof(check))) {
+-		ifc->isolated = true;
+-		ifc->failures++;
+-		dev_err(eth->dev, "IFC restore failed, observer isolated\n");
+-		return -EIO;
+-	}
++	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != ifc->cfg)
++		goto isolate;
++	/* Always attempt the other saved row after an individual failure. */
++	for (i = 0; i < ifc->count; i++) {
++		struct ifc_row check = {};
++
++		if (ifc_transfer(eth, i, &ifc[i].saved, IFC_RESTORE) ||
++		    ifc_transfer(eth, i, &check, IFC_SAVE) ||
++		    memcmp(&check, &ifc[i].saved, sizeof(check)))
++			failed = true;
++	}
++	if (!failed)
++		return 0;
++isolate:
++	ifc->isolated = true;
++	ifc->failures++;
++	dev_err(eth->dev, "IFC restore failed, observer isolated\n");
++	return -EIO;
++}
++
++static int ifc_start(struct airoha_ifc *ifc, bool down);
++
++static int ifc_migration(struct airoha_ifc *g, struct ifc_binding *pair)
++{
++	unsigned int d = g->direction;
++	struct ifc_binding *old = &g->pair[d];
++
++	if (!ifc_same(&pair[!d], &g->pair[!d]) ||
++	    memcmp(&pair[d].orig, &old->orig, sizeof(old->orig)) ||
++	    memcmp(&pair[d].nat, &old->nat, sizeof(old->nat)))
++		return -ESTALE;
++	if (!g->migrated && old->slot != pair[d].slot) {
++		*old = pair[d];
++		g->migrated = true;
++		return -EAGAIN;
++	}
++	if (!ifc_same(old, &pair[d]))
++		return -ESTALE;
++	if (!g->samples && (!g->migrated || old->stamp == pair[d].stamp || pair[d].qid != 3))
++		return -EAGAIN;
++	old->qid = pair[d].qid;
+ 	return 0;
+ }
+-
+-static int ifc_start(struct airoha_ifc *ifc, bool down);
+ 
+ static void ifc_tick(struct work_struct *work)
+ {
+ 	struct airoha_ifc *ifc = container_of(to_delayed_work(work), struct airoha_ifc, work);
+ 	struct airoha_eth *eth = ifc->ppe->eth;
+-	u32 __iomem *box;
+-	u32 w[4];
+-	struct ifc_binding pair[2];
+-	unsigned int d;
++	struct ifc_binding pair[IFC_CAPACITY][2];
++	u32 __iomem *box[IFC_CAPACITY];
++	u32 w[IFC_CAPACITY][4];
++	unsigned int i, d;
++	bool waiting = false;
++	int err;
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 	d = ifc->direction;
+ 	if (ifc->arming) {
+ 		ifc->arming = false;
+-		if (ifc_find_pair(ifc, pair) || !ifc_same(pair, ifc->pair) ||
+-		    !ifc_same(pair + 1, ifc->pair + 1) ||
+-		    pair[d].stamp == ifc->pair[d].stamp ||
+-		    pair[0].qid != 3 || pair[1].qid != 3 ||
+-		    ifc->dpi_epoch != READ_ONCE(ifc->ppe->audit_dpi_epoch) ||
+-		    ifc_start(ifc, d))
+-			ifc->rejected++;
++		if (ifc_find_pairs(ifc, pair) ||
++		    ifc->dpi_epoch != READ_ONCE(ifc->ppe->audit_dpi_epoch))
++			goto reject;
++		for (i = 0; i < ifc->count; i++)
++			if (!ifc_same(pair[i], ifc[i].pair) ||
++			    !ifc_same(pair[i] + 1, ifc[i].pair + 1) ||
++			    pair[i][d].stamp == ifc[i].pair[d].stamp ||
++			    pair[i][0].qid != 3 || pair[i][1].qid != 3)
++				goto reject;
++		if (ifc_start(ifc, d))
++			goto reject;
+ 		goto out;
+ 	}
+ 	if (!ifc->active)
+ 		goto out;
+-	box = ifc_box(ifc);
+-	if (time_after_eq(jiffies, ifc->expires)) {
+-		ifc_stop(ifc);
+-	} else if (!box || (!ifc_observe_only(ifc) && ifc->samples && readl(box + 17) != ifc->seq) ||
+-		   airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1) ||
+-		   ifc_page(eth, 3, IFC_GROUP, 0, false, w, 4)) {
+-		ifc->failures++;
+-		ifc_stop(ifc);
+-	} else {
+-		if (ifc->automatic) {
+-			struct ifc_binding *old = &ifc->pair[d];
+-			int err = ifc_find_pair(ifc, pair);
+-
+-			if (ifc_policy_gen(box) != ifc->policy_gen)
++	if (time_after_eq(jiffies, ifc->expires))
++		goto stop;
++	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1))
++		goto fail;
++	for (i = 0; i < ifc->count; i++) {
++		box[i] = ifc_box(&ifc[i]);
++		if (!box[i] || (!ifc_observe_only(ifc) && ifc[i].samples &&
++				readl(box[i] + 17) != ifc[i].seq) ||
++		    ifc_page(eth, 3, IFC_GROUP + i, 0, false, w[i], 4))
++			goto fail;
++	}
++	if (ifc->automatic) {
++		err = ifc_find_pairs(ifc, pair);
++		if (ifc_policy_gen(box[0]) != ifc->policy_gen)
++			goto reject;
++		if (err && (err != -ENOENT || ifc->samples))
++			goto reject;
++		if (err) {
++			waiting = true;
++		} else {
++			for (i = 0; i < ifc->count; i++) {
++				err = ifc_migration(&ifc[i], pair[i]);
++				if (err && err != -EAGAIN)
++					goto reject;
++				waiting |= err == -EAGAIN;
++			}
++		}
++		if (waiting) {
++			if (++ifc->retries >= 10)
+ 				goto reject;
+-			if (err || !ifc_same(&pair[!d], &ifc->pair[!d]) ||
+-			    memcmp(&pair[d].orig, &old->orig, sizeof(old->orig)) ||
+-			    memcmp(&pair[d].nat, &old->nat, sizeof(old->nat))) {
+-				if (!ifc->migrated && err == -ENOENT && ++ifc->retries < 10)
+-					goto wait;
+-				goto reject;
+-			}
+-			if (!ifc->migrated && old->slot != pair[d].slot) {
+-				*old = pair[d];
+-				ifc->migrated = true;
+-				goto wait;
+-			}
+-			if (!ifc_same(old, &pair[d]))
+-				goto reject;
+-			if (!ifc->samples && (!ifc->migrated || old->stamp == pair[d].stamp ||
+-					     pair[d].qid != 3)) {
+-				if (++ifc->retries >= 10)
+-					goto reject;
+-				goto wait;
+-			}
+-			old->qid = pair[d].qid;
++			goto next;
+ 		}
+-		spin_lock_bh(&ppe_lock);
+-		if (ifc->automatic && (!ifc_current(ifc) ||
+-				       (!ifc_observe_only(ifc) && ifc->samples && !ifc->permit))) {
++	}
++	spin_lock_bh(&ppe_lock);
++	for (i = 0; i < ifc->count; i++) {
++		struct airoha_ifc *g = &ifc[i];
++
++		if (g->automatic && (!ifc_current(g) ||
++		    (!ifc_observe_only(g) && g->samples && !g->permit))) {
+ 			spin_unlock_bh(&ppe_lock);
+ 			goto reject;
+ 		}
+-		w[3] &= 0xffffff;
+-		/* Keep 5/6 as raw calibration controls. Commands 7/8 publish
+-		 * a distinct TCP sample, with the same revocation as UDP.
+-		 */
+-		if (ifc->tcp) {
+-			memcpy(ifc->raw, w, sizeof(ifc->raw));
+-			ifc->raw_ms = ktime_to_ms(ktime_get());
++	}
++	for (i = 0; i < ifc->count; i++) {
++		struct airoha_ifc *g = &ifc[i];
++
++		w[i][3] &= 0xffffff;
++		if (g->tcp) {
++			memcpy(g->raw, w[i], sizeof(g->raw));
++			g->raw_ms = ktime_to_ms(ktime_get());
+ 		}
+-		if (!ifc_observe_only(ifc)) {
+-			ifc_publish(ifc, box, ifc->epoch, w);
+-			if (ifc->bounded)
+-				ifc->raw_ms = readl(box + 3);
++		if (!ifc_observe_only(g)) {
++			ifc_publish(g, box[i], ifc->epoch, w[i]);
++			if (g->bounded)
++				g->raw_ms = readl(box[i] + 3);
+ 		}
+-		spin_unlock_bh(&ppe_lock);
+-		ifc->samples++;
+-wait:
+-		schedule_delayed_work(&ifc->work, msecs_to_jiffies(510));
+-	}
++		g->samples++;
++	}
++	spin_unlock_bh(&ppe_lock);
++next:
++	schedule_delayed_work(&ifc->work, msecs_to_jiffies(510));
+ 	goto out;
++fail:
++	ifc->failures++;
++	goto stop;
+ reject:
+ 	ifc->rejected++;
+-	ifc_stop(ifc);
++stop:
++	if (ifc->active)
++		ifc_stop(ifc);
+ out:
+ 	mutex_unlock(&flow_offload_mutex);
+ }
+ 
+-static int ifc_start(struct airoha_ifc *ifc, bool down)
++static int ifc_install(struct airoha_ifc *ifc, bool down)
+ {
+ 	struct airoha_eth *eth = ifc->ppe->eth;
+ 	struct ifc_row row = {}, check = {};
++
++	row.tcam[0][1][0] = ifc->tcp ? IPPROTO_TCP : IPPROTO_UDP;
++	row.tcam[0][1][1] = 0xff;
++	row.tcam[0][2][0] = down ? 0x0a0a1401 : 0x0a0a1402;
++	row.tcam[0][3][0] = down ? 0x0a0a1402 : 0x0a0a0a0a;
++	row.tcam[0][6][0] = down ? (47611U << 16) | 47601 : (47601U << 16) | 47611;
++	if (ifc->automatic) {
++		struct airoha_foe_ipv4_tuple *t = &ifc->pair[down].orig;
++
++		row.tcam[0][2][0] = t->dest_ip;
++		row.tcam[0][3][0] = t->src_ip;
++		row.tcam[0][6][0] = t->ports;
++	}
++	row.tcam[0][2][1] = row.tcam[0][3][1] = row.tcam[0][6][1] = ~0U;
++	row.tcam[0][8][0] = 0x42;
++	row.tcam[0][8][1] = 0xc2;
++	row.action[2][0] = 0xc8000000 | ((IFC_GROUP + ifc->index) << 16);
++	if (ifc_transfer(eth, ifc->index, &row, IFC_INSTALL) || ifc_transfer(eth, ifc->index, &check, IFC_SAVE) ||
++	    memcmp(row.action, check.action, sizeof(row.action)))
++		return -EIO;
++	return 0;
++}
++
++static int ifc_start(struct airoha_ifc *ifc, bool down)
++{
++	struct airoha_eth *eth = ifc->ppe->eth;
+ 	u32 __iomem *box = ifc_box(ifc);
+ 	u32 action;
+ 	int i;
+@@ -4066,27 +4159,17 @@
+ 		if (action & BIT(31))
+ 			return -EBUSY;
+ 	}
+-	if (ifc_transfer(eth, &ifc->saved, IFC_SAVE))
+-		return -ETIMEDOUT;
+-	row.tcam[0][1][0] = ifc->tcp ? IPPROTO_TCP : IPPROTO_UDP;
+-	row.tcam[0][1][1] = 0xff;
+-	row.tcam[0][2][0] = down ? 0x0a0a1401 : 0x0a0a1402;
+-	row.tcam[0][3][0] = down ? 0x0a0a1402 : 0x0a0a0a0a;
+-	row.tcam[0][6][0] = down ? (47611U << 16) | 47601 : (47601U << 16) | 47611;
+-	if (ifc->automatic) {
+-		struct airoha_foe_ipv4_tuple *t = &ifc->pair[down].orig;
+-
+-		row.tcam[0][2][0] = t->dest_ip;
+-		row.tcam[0][3][0] = t->src_ip;
+-		row.tcam[0][6][0] = t->ports;
+-	}
+-	row.tcam[0][2][1] = row.tcam[0][3][1] = row.tcam[0][6][1] = ~0U;
+-	row.tcam[0][8][0] = 0x42;
+-	row.tcam[0][8][1] = 0xc2;
+-	row.action[2][0] = 0xc8000000 | (IFC_GROUP << 16);
+-	if (ifc_transfer(eth, &row, IFC_INSTALL) || ifc_transfer(eth, &check, IFC_SAVE) ||
+-	    memcmp(row.action, check.action, sizeof(row.action)))
+-		goto rollback;
++	/* Save every row before the first installation. */
++	for (i = 0; i < ifc->count; i++) {
++		if (!ifc_box(&ifc[i]))
++			return -ENODEV;
++		ifc[i].policy_gen = ifc->policy_gen;
++		if (ifc_transfer(eth, i, &ifc[i].saved, IFC_SAVE))
++			return -ETIMEDOUT;
++	}
++	for (i = 0; i < ifc->count; i++)
++		if (ifc_install(&ifc[i], down))
++			goto rollback;
+ 	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg | 1);
+ 	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1))
+ 		goto rollback;
+@@ -4111,7 +4194,7 @@
+ 	mutex_lock(&flow_offload_mutex);
+ 	if (ifc->stopping || ifc->isolated)
+ 		err = -EIO;
+-	else if (value > 8)
++	else if (value > 12)
+ 		err = -EINVAL;
+ 	else if (!value) {
+ 		ifc->arming = false;
+@@ -4120,19 +4203,31 @@
+ 	} else if (ifc->active || ifc->arming) {
+ 		err = -EBUSY;
+ 	} else {
+-		ifc->automatic = value > 2;
+-		ifc->tcp = value > 4;
+-		ifc->bounded = value > 6;
+-		ifc->direction = (value - 1) & 1;
+-		ifc->samples = 0;
+-		ifc->migrated = false;
+-		ifc->retries = 0;
++		struct ifc_binding pair[IFC_CAPACITY][2];
++		u32 dpi = READ_ONCE(ifc->ppe->audit_dpi_epoch);
++		int i;
++
++		/* 9/10 select two UDP pairs, 11/12 two bounded TCP pairs. */
++		ifc->count = value > 8 ? 2 : 1;
++		for (i = 0; i < ifc->count; i++) {
++			struct airoha_ifc *g = &ifc[i];
++
++			g->automatic = value > 2;
++			g->tcp = (value >= 5 && value <= 8) || value >= 11;
++			g->bounded = g->tcp && value >= 7;
++			g->direction = (value - 1) & 1;
++			g->samples = 0;
++			g->migrated = false;
++			g->retries = 0;
++			g->dpi_epoch = dpi;
++		}
+ 		if (!ifc->automatic) {
+ 			err = ifc_start(ifc, ifc->direction);
+ 		} else {
+-			ifc->dpi_epoch = READ_ONCE(ifc->ppe->audit_dpi_epoch);
+-			err = ifc_find_pair(ifc, ifc->pair);
++			err = ifc_find_pairs(ifc, pair);
+ 			if (!err) {
++				for (i = 0; i < ifc->count; i++)
++					memcpy(ifc[i].pair, pair[i], sizeof(pair[i]));
+ 				ifc->arming = true;
+ 				mod_delayed_work(system_wq, &ifc->work, msecs_to_jiffies(1100));
+ 			} else {
+@@ -4169,6 +4264,25 @@
+ 	if (ifc->tcp && ifc->active && ifc->samples)
+ 		seq_printf(s, " ms=%u blo=%u bhi=%u plo=%u phi=%u", ifc->raw_ms,
+ 			   ifc->raw[0], ifc->raw[1], ifc->raw[2], ifc->raw[3]);
++	seq_printf(s, " groups=%u", ifc->count);
++	if (ifc->count == 2) {
++		struct airoha_ifc *g = ifc + 1;
++
++		box = ifc_box(g);
++		ack = kbps = decision = 0;
++		if (ifc->active && g->samples && box) {
++			ack = readl(box + 17);
++			kbps = readl(box + 18);
++			decision = readl(box + 19);
++			if (ack != g->seq || ack != readl(box + 17))
++				kbps = decision = 0;
++		}
++		seq_printf(s, " slot=%u slot2=%u migrated2=%u seq2=%u ack2=%u kbps2=%u decision2=%u qid2=%u",
++			   ifc->active ? ifc->pair[ifc->direction].slot : 0,
++			   ifc->active ? g->pair[g->direction].slot : 0,
++			   g->migrated, g->seq, ack, kbps, decision,
++			   ifc->active ? g->pair[g->direction].qid : 0);
++	}
+ 	seq_putc(s, '\n');
+ 	mutex_unlock(&flow_offload_mutex);
+ 	return 0;
+@@ -4246,11 +4360,15 @@
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
+ 	if (of_machine_is_compatible("fiberhome,hg5585f-ct")) {
+-		struct airoha_ifc *ifc = devm_kzalloc(eth->dev, sizeof(*ifc), GFP_KERNEL);
++		struct airoha_ifc *ifc = devm_kcalloc(eth->dev, IFC_CAPACITY, sizeof(*ifc), GFP_KERNEL);
+ 
+ 		if (ifc) {
+ 			ppe->ifc = ifc;
+-			ifc->ppe = ppe;
++			ifc->count = 1;
++			for (int i = 0; i < IFC_CAPACITY; i++) {
++				ifc[i].ppe = ppe;
++				ifc[i].index = i;
++			}
+ 			INIT_DELAYED_WORK(&ifc->work, ifc_tick);
+ 			debugfs_create_file("ifc_test", 0200, ppe->debugfs_dir, ifc, &ifc_control);
+ 			debugfs_create_file("ifc_status", 0400, ppe->debugfs_dir, ifc, &ifc_status_fops);

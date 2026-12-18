@@ -1,0 +1,22 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: index QDMA scheduler modes within each register
+
+Each 32-bit register holds eight channel modes. The absolute channel
+index places channels 8 through 15 above bit 31 and exceeds even a
+64-bit mask for channels 16 through 31. Use the low three bits for
+both the update mask and the prepared value.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3726,8 +3726,8 @@ static int airoha_qdma_set_chan_tx_sched_raw(struct airoha_qdma *qdma,
+ 	}
+ 
+ 	airoha_qdma_rmw(qdma, REG_CHAN_QOS_MODE(channel >> 3),
+-			CHAN_QOS_MODE_MASK(channel),
+-			__field_prep(CHAN_QOS_MODE_MASK(channel), mode));
++			CHAN_QOS_MODE_MASK(channel & 7),
++			__field_prep(CHAN_QOS_MODE_MASK(channel & 7), mode));
+ 
+ 	return 0;
+ }

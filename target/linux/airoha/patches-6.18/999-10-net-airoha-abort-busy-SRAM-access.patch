@@ -1,0 +1,38 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: abort PPE SRAM access on NPU lock timeout
+
+Drop the ARM request and unwind RCU on contention timeout. Distinguish
+an unavailable lock from an inactive NPU and skip indirect accesses.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -76,6 +76,11 @@
+ 		    !readl(&lock->npu_active))
+ 			break;
+ 		udelay(1);
++	}
++	if (i == 500) {
++		writel(0, &lock->arm_want);
++		rcu_read_unlock();
++		return ERR_PTR(-ETIMEDOUT);
+ 	}
+ 
+ 	return lock;
+@@ -1238,6 +1243,8 @@
+ 		int i, err;
+ 
+ 		nlock = airoha_ppe_sram_npu_lock(ppe);
++		if (IS_ERR(nlock))
++			return NULL;
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_CTRL(ppe2),
+ 			     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
+ 			     PPE_SRAM_CTRL_REQ_MASK);
+@@ -1310,6 +1317,8 @@
+ 	int i, err;
+ 
+ 	nlock = airoha_ppe_sram_npu_lock(ppe);
++	if (IS_ERR(nlock))
++		return PTR_ERR(nlock);
+ 	for (i = 0; i < sizeof(*hwe) / sizeof(*ptr); i++)
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
+ 

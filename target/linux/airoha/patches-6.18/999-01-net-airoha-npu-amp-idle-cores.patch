@@ -1,0 +1,458 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: boot idle MT7916 NPU cores into polling AMP stub
+
+Boot cores 4-6 at their own reserved DRAM trampoline on the stock 98K
+MT7916 RX-only configuration. Provide fault recovery, live control slots
+and bounded debugfs payload/shared-memory access without changing the
+stock firmware region or its active core boot addresses.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/devcoredump.h>
++#include <linux/debugfs.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/firmware.h>
+ #include <linux/platform_device.h>
+@@ -12,7 +13,9 @@
+ #include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/regmap.h>
++#include <linux/seq_file.h>
+ #include <linux/sysfs.h>
++#include <linux/uaccess.h>
+ 
+ #include "airoha_eth.h"
+ 
+@@ -76,6 +79,324 @@
+ #define REG_WDT_TIMER_CTRL(_n)		(NPU_TIMER_BASE_ADDR + ((_n) * 0x100))
+ #define WDT_EN_MASK			BIT(25)
+ #define WDT_INTR_MASK			BIT(21)
++
++#define NPU_AUX_STUB_OFFSET		0x400000
++#define NPU_AUX_CTRL_OFFSET		0x401000
++#define NPU_AUX_PAYLOAD_OFFSET		0x420000
++#define NPU_AUX_SHM_OFFSET		0x520000
++#define NPU_AUX_REGION_SIZE		SZ_1M
++#define NPU_AUX_STATE_RUN		2
++#define NPU_AUX_CMD_RUN			1
++#define NPU_AUX_CMD_STOP			2
++
++static unsigned int aux_cores_mask = 0x70;
++module_param(aux_cores_mask, uint, 0444);
++MODULE_PARM_DESC(aux_cores_mask,
++		"Bitmask of idle NPU cores (subset of 0x70) booted into AMP stub");
++
++struct airoha_npu_aux_slot {
++	u32 magic;
++	u32 hart_id;
++	u32 state;
++	u32 heartbeat;
++	u32 mcycle;
++	u32 cmd;
++	u32 entry_addr;
++	u32 arg_addr;
++	u32 result;
++	u32 fault_mcause;
++	u32 fault_mepc;
++	u32 fault_mtval;
++	u32 runs;
++	u32 reserved[3];
++};
++
++static_assert(sizeof(struct airoha_npu_aux_slot) == 0x40);
++
++static const u32 npu_aux_stub[] = {
++	0x00010001, 0x00010001, 0x00010001, 0x00010001,
++	0x0000100f, 0x0ff0000f, 0x30047073, 0x30401073,
++	0xf14024f3, 0xffc48293, 0x64634309, 0x03171453,
++	0x03130000, 0x10730e63, 0x14373053, 0x93134440,
++	0x941a0062, 0x24234305, 0x24f30064, 0x8293f140,
++	0xc137ffc4, 0x93138440, 0x911a00f2, 0x44401437,
++	0x00629313, 0x6337941a, 0x03134155, 0x20238313,
++	0xc0440064, 0xb00022f3, 0x000d73b7, 0xd8038393,
++	0xb0002373, 0x40530e33, 0xfe7e6ce3, 0x00642823,
++	0x00c42283, 0x26230285, 0x000f0054, 0x22830310,
++	0x43090144, 0x04628663, 0x95e34305, 0x000ffc62,
++	0x22830230, 0x03370184, 0xe3638442, 0x03370462,
++	0xff638452, 0xf3130262, 0x1b630032, 0x43090203,
++	0x00642423, 0x0ff0000f, 0x0000100f, 0x4c4c8526,
++	0x92828622, 0x2283d008, 0x02850304, 0x02542823,
++	0x00042a23, 0x24234285, 0x000f0054, 0xbf9d0310,
++	0xdead02b7, 0x20230285, 0x000f0254, 0x2a230310,
++	0xb78d0004, 0xf14024f3, 0xffc48293, 0x44401437,
++	0x9416029a, 0x342022f3, 0x02542223, 0x341022f3,
++	0x02542423, 0x343022f3, 0x02542623, 0x00042a23,
++	0x2423428d, 0x000f0054, 0x82930310, 0x02beffc4,
++	0x8440c137, 0x02979116, 0x82930000, 0x9073ef42,
++	0x02933412, 0xb0730880, 0x10733002, 0x00733040,
++	0x00733020, 0xbff51050,
++};
++
++static struct airoha_npu_aux_slot __iomem *
++airoha_npu_aux_slot(struct airoha_npu *npu, unsigned int hart)
++{
++	return npu->binary_base + NPU_AUX_CTRL_OFFSET + (hart - 4) * 0x40;
++}
++
++static bool airoha_npu_aux_busy(struct airoha_npu *npu)
++{
++	unsigned int hart;
++
++	for (hart = 4; hart <= 6; hart++) {
++		struct airoha_npu_aux_slot __iomem *slot;
++
++		if (!(npu->aux_mask & BIT(hart)))
++			continue;
++		slot = airoha_npu_aux_slot(npu, hart);
++		if (readl(&slot->state) == NPU_AUX_STATE_RUN || readl(&slot->cmd))
++			return true;
++	}
++
++	return false;
++}
++
++static int airoha_npu_aux_status_show(struct seq_file *seq, void *unused)
++{
++	struct airoha_npu *npu = seq->private;
++	unsigned int hart;
++
++	seq_printf(seq, "aux_mask=0x%x binary_phys=%pa binary_size=0x%llx\n",
++		   npu->aux_mask, &npu->binary_phys,
++		   (unsigned long long)npu->binary_size);
++	for (hart = 0; hart < NPU_NUM_CORES; hart++) {
++		u32 boot, pc;
++		int err;
++
++		err = regmap_read(npu->regmap, REG_CR_BOOT_BASE(hart), &boot);
++		if (err)
++			return err;
++		err = regmap_read(npu->regmap, REG_PC_DBG(hart), &pc);
++		if (err)
++			return err;
++		seq_printf(seq, "core=%u BOOT_BASE=0x%08x PC=0x%08x\n",
++			   hart, boot, pc);
++	}
++	for (hart = 4; hart <= 6; hart++) {
++		struct airoha_npu_aux_slot __iomem *slot;
++
++		slot = airoha_npu_aux_slot(npu, hart);
++		seq_printf(seq, "core=%u enabled=%u", hart,
++			   !!(npu->aux_mask & BIT(hart)));
++#define AUX_SHOW(field) seq_printf(seq, " " #field "=0x%08x", readl(&slot->field))
++		AUX_SHOW(magic);
++		AUX_SHOW(hart_id);
++		AUX_SHOW(state);
++		AUX_SHOW(heartbeat);
++		AUX_SHOW(mcycle);
++		AUX_SHOW(cmd);
++		AUX_SHOW(entry_addr);
++		AUX_SHOW(arg_addr);
++		AUX_SHOW(result);
++		AUX_SHOW(fault_mcause);
++		AUX_SHOW(fault_mepc);
++		AUX_SHOW(fault_mtval);
++		AUX_SHOW(runs);
++		AUX_SHOW(reserved[0]);
++		AUX_SHOW(reserved[1]);
++		AUX_SHOW(reserved[2]);
++#undef AUX_SHOW
++		seq_putc(seq, '\n');
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_npu_aux_status);
++
++static ssize_t airoha_npu_aux_ctrl_write(struct file *file,
++				       const char __user *buffer,
++				       size_t count, loff_t *position)
++{
++	struct airoha_npu *npu = file->private_data;
++	struct airoha_npu_aux_slot __iomem *slot;
++	u32 entry = npu->binary_phys + NPU_AUX_PAYLOAD_OFFSET;
++	u32 arg = 0, cmd;
++	unsigned int hart;
++	char *text, **argv;
++	int argc, err = -EINVAL;
++
++	if (!count || count > 128)
++		return -EINVAL;
++	text = memdup_user_nul(buffer, count);
++	if (IS_ERR(text))
++		return PTR_ERR(text);
++	argv = argv_split(GFP_KERNEL, text, &argc);
++	kfree(text);
++	if (!argv)
++		return -ENOMEM;
++	if (argc < 2 || argc > 4 || kstrtouint(argv[1], 10, &hart) ||
++	    hart < 4 || hart > 6 || !(npu->aux_mask & BIT(hart)))
++		goto out;
++	if (!strcmp(argv[0], "run")) {
++		cmd = NPU_AUX_CMD_RUN;
++		if ((argc >= 3 && kstrtou32(argv[2], 16, &entry)) ||
++		    (argc == 4 && kstrtou32(argv[3], 16, &arg)) ||
++		    entry < npu->binary_phys + NPU_AUX_PAYLOAD_OFFSET ||
++		    entry >= npu->binary_phys + NPU_AUX_SHM_OFFSET ||
++		    (entry & 3))
++			goto out;
++	} else if (!strcmp(argv[0], "stop") && argc == 2) {
++		cmd = NPU_AUX_CMD_STOP;
++	} else {
++		goto out;
++	}
++
++	mutex_lock(&npu->aux_lock);
++	slot = airoha_npu_aux_slot(npu, hart);
++	if (cmd == NPU_AUX_CMD_RUN &&
++	    (readl(&slot->state) == NPU_AUX_STATE_RUN || readl(&slot->cmd))) {
++		err = -EBUSY;
++	} else {
++		if (cmd == NPU_AUX_CMD_RUN) {
++			writel(entry, &slot->entry_addr);
++			writel(arg, &slot->arg_addr);
++		}
++		dma_wmb();
++		writel(cmd, &slot->cmd);
++		err = 0;
++	}
++	mutex_unlock(&npu->aux_lock);
++out:
++	argv_free(argv);
++	return err ? err : count;
++}
++
++static const struct file_operations airoha_npu_aux_ctrl_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = airoha_npu_aux_ctrl_write,
++};
++
++static ssize_t airoha_npu_aux_read(struct file *file, char __user *buffer,
++				 size_t count, loff_t *position, u32 offset)
++{
++	struct airoha_npu *npu = file->private_data;
++	void *data;
++
++	if (*position < 0)
++		return -EINVAL;
++	if (*position >= NPU_AUX_REGION_SIZE)
++		return 0;
++	count = min_t(size_t, count, NPU_AUX_REGION_SIZE - *position);
++	if (!count)
++		return 0;
++	data = kvmalloc(count, GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	memcpy_fromio(data, npu->binary_base + offset + *position, count);
++	if (copy_to_user(buffer, data, count)) {
++		kvfree(data);
++		return -EFAULT;
++	}
++	kvfree(data);
++	*position += count;
++	return count;
++}
++
++static ssize_t airoha_npu_aux_write(struct file *file,
++				  const char __user *buffer, size_t count,
++				  loff_t *position, u32 offset)
++{
++	struct airoha_npu *npu = file->private_data;
++	void *data;
++	int err = 0;
++
++	if (*position < 0)
++		return -EINVAL;
++	if (!count)
++		return 0;
++	if (*position >= NPU_AUX_REGION_SIZE ||
++	    count > NPU_AUX_REGION_SIZE - *position)
++		return -EFBIG;
++	data = kvmalloc(count, GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	if (copy_from_user(data, buffer, count)) {
++		kvfree(data);
++		return -EFAULT;
++	}
++	mutex_lock(&npu->aux_lock);
++	if (offset == NPU_AUX_PAYLOAD_OFFSET && airoha_npu_aux_busy(npu)) {
++		err = -EBUSY;
++	} else {
++		memcpy_toio(npu->binary_base + offset + *position, data, count);
++		dma_wmb();
++		*position += count;
++	}
++	mutex_unlock(&npu->aux_lock);
++	kvfree(data);
++	return err ? err : count;
++}
++
++static loff_t airoha_npu_aux_llseek(struct file *file, loff_t offset, int whence)
++{
++	return fixed_size_llseek(file, offset, whence, NPU_AUX_REGION_SIZE);
++}
++
++#define AUX_REGION_FOPS(name, offset) \
++static ssize_t airoha_npu_aux_##name##_read(struct file *file, \
++		char __user *buffer, size_t count, loff_t *position) \
++{ \
++	return airoha_npu_aux_read(file, buffer, count, position, offset); \
++} \
++static ssize_t airoha_npu_aux_##name##_write(struct file *file, \
++		const char __user *buffer, size_t count, loff_t *position) \
++{ \
++	return airoha_npu_aux_write(file, buffer, count, position, offset); \
++} \
++static const struct file_operations airoha_npu_aux_##name##_fops = { \
++	.owner = THIS_MODULE, \
++	.open = simple_open, \
++	.read = airoha_npu_aux_##name##_read, \
++	.write = airoha_npu_aux_##name##_write, \
++	.llseek = airoha_npu_aux_llseek, \
++}
++
++AUX_REGION_FOPS(payload, NPU_AUX_PAYLOAD_OFFSET);
++AUX_REGION_FOPS(shm, NPU_AUX_SHM_OFFSET);
++#undef AUX_REGION_FOPS
++
++static void airoha_npu_aux_debugfs_remove(void *data)
++{
++	struct airoha_npu *npu = data;
++
++	debugfs_remove_recursive(npu->debugfs_dir);
++}
++
++static int airoha_npu_aux_debugfs_init(struct airoha_npu *npu)
++{
++	int err;
++
++	if (!npu->aux_mask)
++		return 0;
++	npu->debugfs_dir = debugfs_create_dir("airoha_npu_aux", NULL);
++	if (IS_ERR_OR_NULL(npu->debugfs_dir))
++		return 0;
++	err = devm_add_action_or_reset(npu->dev, airoha_npu_aux_debugfs_remove, npu);
++	if (err)
++		return err;
++	debugfs_create_file("status", 0400, npu->debugfs_dir, npu,
++			    &airoha_npu_aux_status_fops);
++	debugfs_create_file("ctrl", 0200, npu->debugfs_dir, npu,
++			    &airoha_npu_aux_ctrl_fops);
++	debugfs_create_file("payload", 0600, npu->debugfs_dir, npu,
++			    &airoha_npu_aux_payload_fops);
++	debugfs_create_file("shm", 0600, npu->debugfs_dir, npu,
++			    &airoha_npu_aux_shm_fops);
++	return 0;
++}
+ 
+ enum {
+ 	NPU_OP_SET = 1,
+@@ -282,9 +603,10 @@
+ 					NPU_EN7581_FIRMWARE_DATA_MAX_SIZE);
+ }
+ 
+-static int airoha_npu_run_firmware(struct device *dev, void __iomem *base,
++static int airoha_npu_run_firmware(struct airoha_npu *npu, void __iomem *base,
+ 				   struct resource *res)
+ {
++	struct device *dev = npu->dev;
+ 	const struct airoha_npu_soc_data *soc;
+ 	void __iomem *addr;
+ 	int ret;
+@@ -296,6 +618,9 @@
+ 	addr = devm_ioremap_resource(dev, res);
+ 	if (IS_ERR(addr))
+ 		return PTR_ERR(addr);
++	npu->binary_base = addr;
++	npu->binary_phys = res->start;
++	npu->binary_size = resource_size(res);
+ 
+ 	/* Try to load firmware images using the firmware names provided via
+ 	 * dts if available.
+@@ -798,6 +1123,7 @@
+ 		return -ENOMEM;
+ 
+ 	npu->dev = dev;
++	mutex_init(&npu->aux_lock);
+ 	npu->ops.ppe_init = airoha_npu_ppe_init;
+ 	npu->ops.ppe_deinit = airoha_npu_ppe_deinit;
+ 	npu->ops.ppe_init_stats = airoha_npu_ppe_stats_setup;
+@@ -872,7 +1198,7 @@
+ 			return -ENOMEM;
+ 	}
+ 
+-	err = airoha_npu_run_firmware(dev, base, &res);
++	err = airoha_npu_run_firmware(npu, base, &res);
+ 	if (err)
+ 		return err;
+ 
+@@ -905,15 +1231,31 @@
+ 	regmap_write(npu->regmap, REG_CR_NPU_MIB(21), 1);
+ 	msleep(100);
+ 
++	if (npu->mt7916_rx_only && res.start == 0x84000000 &&
++	    npu->binary_size >= NPU_AUX_SHM_OFFSET + NPU_AUX_REGION_SIZE) {
++		npu->aux_mask = aux_cores_mask & (BIT(4) | BIT(5) | BIT(6));
++		if (npu->aux_mask) {
++			memset_io(npu->binary_base + NPU_AUX_STUB_OFFSET, 0, SZ_8K);
++			memcpy_toio(npu->binary_base + NPU_AUX_STUB_OFFSET,
++				    npu_aux_stub, sizeof(npu_aux_stub));
++			dma_wmb();
++		}
++	}
++
+ 	/* setting booting address */
+ 	for (i = 0; i < NPU_NUM_CORES; i++)
+-		regmap_write(npu->regmap, REG_CR_BOOT_BASE(i), res.start);
++		regmap_write(npu->regmap, REG_CR_BOOT_BASE(i),
++			     res.start + ((npu->aux_mask & BIT(i)) ?
++					  NPU_AUX_STUB_OFFSET : 0));
+ 	usleep_range(1000, 2000);
+ 
+ 	/* enable NPU cores */
+ 	regmap_write(npu->regmap, REG_CR_BOOT_CONFIG, 0xff);
+ 	regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 0x1);
+ 	msleep(100);
++	if (npu->aux_mask)
++		dev_info(dev, "AMP aux cores enabled (mask=0x%x, stub=0x%x)\n",
++			 npu->aux_mask, (u32)(res.start + NPU_AUX_STUB_OFFSET));
+ 
+ 	if (npu->mt7916_rx_only) {
+ 		dev_info(dev,
+@@ -930,7 +1272,7 @@
+ 
+ 	platform_set_drvdata(pdev, npu);
+ 
+-	return 0;
++	return airoha_npu_aux_debugfs_init(npu);
+ }
+ 
+ static struct platform_driver airoha_npu_driver = {
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -7,6 +7,7 @@
+ #define AIROHA_OFFLOAD_H
+ 
+ #include <linux/skbuff.h>
++#include <linux/mutex.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+ 
+@@ -261,6 +262,12 @@
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	void __iomem *binary_base;
++	phys_addr_t binary_phys;
++	resource_size_t binary_size;
++	u32 aux_mask;
++	struct dentry *debugfs_dir;
++	struct mutex aux_lock;
+ 	/* Firmware identity sampled once during probe, never by status readers. */
+ 	u32 fw_version;
+ 	bool fw_version_valid;

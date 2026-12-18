@@ -1,0 +1,81 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: snapshot NF binding generation with debugfs rows
+
+Copy the FOE entry and read its counters under the same PPE lock.
+Report the slot generation only for bound netfilter-owned entries.
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -953,8 +953,9 @@
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
+-struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+-						  u32 hash);
++bool airoha_ppe_foe_snapshot(struct airoha_ppe *ppe, u32 hash,
++			     struct airoha_foe_entry *entry, u64 *generation,
++			     struct airoha_foe_stats64 *stats);
+ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+ 				    struct airoha_foe_stats64 *stats);
+ int airoha_ppe_set_audit_dpi_mode(struct airoha_ppe *ppe, u32 mode);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1260,16 +1260,27 @@
+ 	return ppe->foe + hash * sizeof(struct airoha_foe_entry);
+ }
+ 
+-struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+-						  u32 hash)
++bool airoha_ppe_foe_snapshot(struct airoha_ppe *ppe, u32 hash,
++			     struct airoha_foe_entry *entry, u64 *generation,
++			     struct airoha_foe_stats64 *stats)
+ {
+ 	struct airoha_foe_entry *hwe;
+ 
++	*generation = 0;
+ 	spin_lock_bh(&ppe_lock);
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++	if (hwe) {
++		*entry = *hwe;
++		if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) ==
++		    AIROHA_FOE_STATE_BIND &&
++		    ppe->slots[hash].owner == AIROHA_PPE_SLOT_OWNER_NF)
++			*generation = ppe->slots[hash].generation;
++		if (entry->ib1 & AIROHA_FOE_IB1_BIND_STATE)
++			airoha_ppe_foe_entry_get_stats(ppe, hash, stats);
++	}
+ 	spin_unlock_bh(&ppe_lock);
+ 
+-	return hwe;
++	return !!hwe;
+ }
+ 
+ static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -66,12 +66,12 @@
+ 		unsigned char h_source[ETH_ALEN] = {};
+ 		struct airoha_foe_stats64 stats = {};
+ 		unsigned char h_dest[ETH_ALEN];
+-		struct airoha_foe_entry *hwe;
++		struct airoha_foe_entry entry, *hwe = &entry;
++		u64 generation;
+ 		u32 type, state, ib2, data;
+ 		bool ipv6 = false, smac_index = false;
+ 
+-		hwe = airoha_ppe_foe_get_entry(ppe, i);
+-		if (!hwe)
++		if (!airoha_ppe_foe_snapshot(ppe, i, hwe, &generation, &stats))
+ 			continue;
+ 
+ 		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+@@ -158,7 +158,8 @@
+ 				cpu_to_be16(hwe->ipv4.l2.src_mac_lo);
+ 		}
+ 
+-		airoha_ppe_foe_entry_get_stats(ppe, i, &stats);
++		if (generation)
++			seq_printf(m, " bind_gen=%llu", generation);
+ 
+ 		*((__be32 *)h_dest) = cpu_to_be32(l2->dest_mac_hi);
+ 		*((__be16 *)&h_dest[4]) = cpu_to_be16(l2->dest_mac_lo);

@@ -1,0 +1,82 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: stream PPE debugfs dumps in small batches
+
+With PREEMPT_NONE a single_open dump of entries can occupy a CPU for
+hundreds of milliseconds while iterating over the SRAM table. Growing
+the seq_file buffer repeats the entire scan. On HG5585F-CT this stalls
+the mt76 TX worker or threaded NAPI when the reader shares their CPU.
+
+Use the first slot of each eight-slot batch as the seq_file position
+for both entries and bind. Yield between batches outside the PPE lock.
+Keep the per-slot snapshot, binding generation, filters and text format.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -7,5 +7,28 @@
++#include <linux/sched.h>
++
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
++#define AIROHA_FOE_DUMP_BATCH 8
++
++static void *airoha_ppe_foe_start(struct seq_file *m, loff_t *pos)
++{
++	if (*pos >= airoha_ppe_get_total_num_entries(m->private))
++		return NULL;
++
++	cond_resched();
++	return pos;
++}
++
++static void *airoha_ppe_foe_next(struct seq_file *m, void *v, loff_t *pos)
++{
++	*pos += AIROHA_FOE_DUMP_BATCH;
++	return airoha_ppe_foe_start(m, pos);
++}
++
++static void airoha_ppe_foe_stop(struct seq_file *m, void *v)
++{
++}
++
+ static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
+ 					   void *src_addr, void *dest_addr,
+@@ -56,6 +79,8 @@
+ 	struct airoha_ppe *ppe = m->private;
+-	u32 ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
++	u32 first = *(loff_t *)private;
++	u32 end = min_t(u32, first + AIROHA_FOE_DUMP_BATCH,
++			airoha_ppe_get_total_num_entries(ppe));
+ 	int i;
+ 
+-	for (i = 0; i < ppe_num_entries; i++) {
++	for (i = first; i < end; i++) {
+ 		const char *state_str, *type_str = "UNKNOWN";
+@@ -199,11 +224,25 @@
+ 	return airoha_ppe_debugfs_foe_show(m, private, false);
+ }
+-DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_foe_all);
++
++static const struct seq_operations airoha_ppe_debugfs_foe_all_sops = {
++	.start = airoha_ppe_foe_start,
++	.next = airoha_ppe_foe_next,
++	.stop = airoha_ppe_foe_stop,
++	.show = airoha_ppe_debugfs_foe_all_show,
++};
++DEFINE_SEQ_ATTRIBUTE(airoha_ppe_debugfs_foe_all);
+ 
+ static int airoha_ppe_debugfs_foe_bind_show(struct seq_file *m, void *private)
+ {
+ 	return airoha_ppe_debugfs_foe_show(m, private, true);
+ }
+-DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_foe_bind);
++
++static const struct seq_operations airoha_ppe_debugfs_foe_bind_sops = {
++	.start = airoha_ppe_foe_start,
++	.next = airoha_ppe_foe_next,
++	.stop = airoha_ppe_foe_stop,
++	.show = airoha_ppe_debugfs_foe_bind_show,
++};
++DEFINE_SEQ_ATTRIBUTE(airoha_ppe_debugfs_foe_bind);
+ 
+ static int airoha_ppe_debugfs_config_show(struct seq_file *m, void *private)

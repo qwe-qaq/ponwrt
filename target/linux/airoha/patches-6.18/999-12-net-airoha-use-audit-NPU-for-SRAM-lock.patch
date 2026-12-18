@@ -1,0 +1,66 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: use the audit NPU for CPU-initialized PPE SRAM locking
+
+AN7581 CPU init leaves eth->npu unset. Use the independent audit reference
+for the shared lock, keeping it across DPI mode changes until PPE shutdown.
+Leave firmware-managed PPE initialization and statistics untouched.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -54,6 +54,8 @@
+ 
+ 	rcu_read_lock();
+ 	npu = rcu_dereference(ppe->eth->npu);
++	if (!npu)
++		npu = rcu_dereference(ppe->audit_npu);
+ 	if (!npu || !npu->binary_base || !npu->aux_mask ||
+ 	    npu->binary_size < AIROHA_NPU_AUDIT_SRAM_LOCK_OFFSET +
+ 			       sizeof(*lock)) {
+@@ -3351,6 +3353,11 @@
+ 	int err, ppe_num_stats_entries;
+ 
+ 	if (airoha_ppe_use_cpu_init(eth)) {
++		if (eth->qdma[0].npu_rx16_owned && !rcu_access_pointer(ppe->audit_npu)) {
++			npu = airoha_npu_get(eth->dev);
++			if (!IS_ERR_OR_NULL(npu))
++				rcu_assign_pointer(ppe->audit_npu, npu);
++		}
+ 		airoha_ppe_an7581_hw_init(eth);
+ 		airoha_ppe_hw_init(ppe);
+ 		WRITE_ONCE(ppe->hw_initialized, true);
+@@ -3857,7 +3864,7 @@
+ 					ARRAY_SIZE(airoha_prebind_ops));
+ 		ppe->prebind_hooks_registered = false;
+ 	}
+-	if (rcu_access_pointer(ppe->audit_npu)) {
++	if (!airoha_ppe_use_cpu_init(eth) && rcu_access_pointer(ppe->audit_npu)) {
+ 		struct airoha_npu *npu = rcu_replace_pointer(ppe->audit_npu, NULL,
+ 							     lockdep_is_held(&flow_offload_mutex));
+ 		synchronize_rcu();
+@@ -3894,13 +3901,6 @@
+ 		nf_unregister_net_hooks(&init_net, airoha_prebind_ops,
+ 					ARRAY_SIZE(airoha_prebind_ops));
+ 		ppe->prebind_hooks_registered = false;
+-	}
+-	if (rcu_access_pointer(ppe->audit_npu)) {
+-		struct airoha_npu *npu = rcu_replace_pointer(ppe->audit_npu, NULL,
+-							     lockdep_is_held(&flow_offload_mutex));
+-		synchronize_rcu();
+-		if (npu)
+-			airoha_npu_put(npu);
+ 	}
+ 	mutex_unlock(&flow_offload_mutex);
+ 
+@@ -3941,6 +3941,12 @@
+ 	} else if (was_initialized && airoha_ppe_use_cpu_init(eth)) {
+ 		airoha_ppe_an7581_hw_deinit(eth);
+ 	}
++	npu = rcu_replace_pointer(ppe->audit_npu, NULL,
++				  lockdep_is_held(&flow_offload_mutex));
++	if (npu) {
++		synchronize_rcu();
++		airoha_npu_put(npu);
++	}
+ 
+ 	mutex_unlock(&flow_offload_mutex);
+ 

@@ -1,0 +1,144 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: mt7916: recover local CT echo replies filtered at sleep entry
+
+The v0 completion releases in-flight buffers without an MPDU report at
+sleep entry. Request per-frame status for small local echo replies on
+busy CT stations. Allow time for late reports and requeue at most once
+through the original wireless netdev. Only the original has a kernel socket.
+
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -152,2 +152,5 @@
+ 	struct timer_list wake_timer;
++	struct timer_list echo_timer;
++	unsigned long sleep_start;
++	u64 sleep_generation;
+ 	unsigned long wake_until;
+@@ -489,2 +492,4 @@
++void mt7915_echo_timeout(struct timer_list *timer);
++
+ void mt7915_m4_register(struct wiphy *wiphy);
+ void mt7915_m4_init(struct mt7915_sta *msta);
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -850,2 +850,3 @@
+ 	timer_setup(&msta->wake_timer, mt7915_wake_timeout, 0);
++	timer_setup(&msta->echo_timer, mt7915_echo_timeout, 0);
+ 	msta->guard_enabled = ext_phy && vif->type == NL80211_IFTYPE_AP &&
+@@ -990,2 +991,3 @@
++	timer_shutdown_sync(&msta->echo_timer);
+ 	timer_shutdown_sync(&msta->wake_timer);
+ 	timer_shutdown_sync(&msta->m4_timer);
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -435,2 +435,7 @@
+ 		if (delay && time_before(now, limit)) {
++			if (p->ps_bit && !timer_pending(&msta->echo_timer)) {
++				msta->sleep_start = now;
++				msta->sleep_generation = READ_ONCE(msta->intra_gen);
++				mod_timer(&msta->echo_timer, now + msecs_to_jiffies(40));
++			}
+ 			set_bit(MT_WCID_FLAG_TX_HOLD, &wcid->flags);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -5,2 +5,5 @@
+ #include <linux/timekeeping.h>
++#include <linux/icmp.h>
++#include <net/ip.h>
++#include <net/sock.h>
+ #include "coredump.h"
+@@ -755,2 +758,84 @@
++#define MT7915_ECHO_RETRIED BIT(7)
++
++static atomic_t echo_recovered = ATOMIC_INIT(0);
++module_param_named(echo_recovered, echo_recovered.counter, int, 0444);
++
++static bool mt7915_local_echo(struct sk_buff *skb)
++{
++	struct iphdr *iph;
++
++	if (!skb->sk || !sk_fullsock(skb->sk) || !skb->sk->sk_kern_sock ||
++	    skb->sk->sk_protocol != IPPROTO_ICMP ||
++	    skb->protocol != htons(ETH_P_IP) || skb->len > 512 ||
++	    skb_headlen(skb) < ETH_HLEN + sizeof(*iph) + sizeof(struct icmphdr) ||
++	    !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP))
++		return false;
++	iph = (struct iphdr *)(skb->data + ETH_HLEN);
++	return iph->version == 4 && iph->ihl == 5 && !ip_is_fragment(iph) &&
++	       iph->protocol == IPPROTO_ICMP && ((struct icmphdr *)(iph + 1))->type == ICMP_ECHOREPLY;
++}
++
++void mt7915_echo_timeout(struct timer_list *timer)
++{
++	struct mt7915_sta *msta = timer_container_of(msta, timer, echo_timer);
++	struct mt7915_dev *dev = msta->vif->phy->dev;
++	struct mt76_wcid *wcid = &msta->wcid;
++	struct ieee80211_vif *vif;
++	struct net_device *netdev;
++	struct sk_buff_head retry;
++	struct sk_buff *skb;
++	unsigned long start;
++	u64 generation;
++	int pid;
++
++	spin_lock_bh(&msta->wake_lock);
++	start = msta->sleep_start;
++	generation = msta->sleep_generation;
++	spin_unlock_bh(&msta->wake_lock);
++	if (time_before(jiffies, start + msecs_to_jiffies(40)))
++		return;
++
++	rcu_read_lock();
++	if (mt76_wcid_ptr(dev, wcid->idx) != wcid || !READ_ONCE(msta->npu_authorized))
++		goto out;
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	netdev = ieee80211_vif_to_wdev(vif)->netdev;
++	if (!netdev || !netif_running(netdev))
++		goto out;
++	__skb_queue_head_init(&retry);
++	spin_lock_bh(&dev->mt76.status_lock);
++	idr_for_each_entry(&wcid->pktid, skb, pid) {
++		struct mt76_tx_cb *cb = mt76_tx_skb_cb(skb);
++		struct sk_buff *copy;
++
++		if (cb->flags != MT_TX_CB_DMA_DONE || cb->pktid != pid ||
++		    !time_in_range(cb->jiffies, start - 1, start + 1) ||
++		    !mt7915_local_echo(skb) || skb->dev != netdev ||
++		    !ether_addr_equal(skb->data, wcid_to_sta(wcid)->addr))
++			continue;
++		copy = skb_copy(skb, GFP_ATOMIC);
++		if (!copy)
++			continue;
++		skb_orphan(copy);
++		cb->flags |= MT7915_ECHO_RETRIED;
++		memset(copy->cb, 0, sizeof(copy->cb));
++		__skb_queue_tail(&retry, copy);
++		if (retry.qlen >= 64)
++			break;
++	}
++	spin_unlock_bh(&dev->mt76.status_lock);
++	while ((skb = __skb_dequeue(&retry))) {
++		if (mt76_wcid_ptr(dev, wcid->idx) == wcid &&
++		    generation == READ_ONCE(msta->intra_gen) && READ_ONCE(msta->npu_authorized)) {
++			if (dev_direct_xmit(skb, 0) == NETDEV_TX_OK)
++				atomic_inc(&echo_recovered);
++		} else {
++			dev_kfree_skb_any(skb);
++		}
++	}
++out:
++	rcu_read_unlock();
++}
++
+ int mt7915_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
+@@ -781,6 +866,9 @@
+ 		if (msta->guard_enabled && qid == MT_TXQ_BE) {
+ 			unsigned long now = jiffies;
+ 
++			if (time_before(now, READ_ONCE(msta->busy_until)) &&
++			    mt7915_local_echo(tx_info->skb))
++				info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
+ 			if (time_after_eq(now, msta->burst_start + msecs_to_jiffies(20))) {
+ 				msta->burst_start = now;
+ 				msta->burst_count = 0;

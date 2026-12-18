@@ -1,0 +1,27 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: encode egress byte buckets in kibibytes
+
+The QDMA channel egress meter interprets its bucket exponent in units of
+1024 bytes. Passing fls(bucket_bytes) directly programs a bucket 1024 times
+larger than requested. With a 128 KiB HTB quantum this allows 128 MiB of
+idle credit and a multi-second upload burst above the configured rate.
+
+Convert the byte bucket to KiB before calculating its exponent. Retain
+the existing minimum requested byte size and packet-mode behavior.
+
+The vendor QDMA module's qdma_dev_trtcm_cfg_init initializes the channel
+egress trtcmBucketByteUnit entry to 1024; generalSetTrtcmBucketSize and
+generalGetTrtcmBucketSize encode and decode this unit explicitly.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3745,6 +3745,8 @@
+ 		return err;
+ 
+ 	val = max_t(u32, bucket_size, MIN_TOKEN_SIZE);
++	if (!(config & TRTCM_PKT_MODE))
++		val >>= 10;
+ 	val = min_t(u32, __fls(val), MAX_TOKEN_SIZE_OFFSET);
+ 
+ 	return airoha_qdma_set_trtcm_param(qdma, channel, addr,

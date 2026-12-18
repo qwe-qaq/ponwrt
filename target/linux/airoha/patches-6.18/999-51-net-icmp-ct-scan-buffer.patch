@@ -1,0 +1,21 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] ipv4: allow CT ICMP replies to span Wi-Fi scan pauses
+
+During repeated station sleep transitions an entire interval of echo
+replies can still be charged to one CPU's control socket. Raise the
+accounting limit on the HG5585F CT only. No memory is preallocated.
+
+--- a/net/ipv4/icmp.c
++++ b/net/ipv4/icmp.c
+@@ -89,4 +89,5 @@
+ #include <linux/timer.h>
+ #include <linux/init.h>
++#include <linux/of.h>
+ #include <linux/uaccess.h>
+ #include <net/checksum.h>
+@@ -1581,3 +1582,5 @@
+ 		sk->sk_sndbuf =	2 * SKB_TRUESIZE(64 * 1024);
++		if (of_machine_is_compatible("fiberhome,hg5585f-ct"))
++			sk->sk_sndbuf = 8 * SKB_TRUESIZE(64 * 1024);
+ 
+ 		/*

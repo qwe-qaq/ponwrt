@@ -1,0 +1,78 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] netfilter: serialize CT lab TCP direction changes with refreshes
+
+--- a/nf_flow_table_offload.c
++++ b/nf_flow_table_offload.c
+@@ -14 +14,2 @@
+ #include <net/netfilter/nf_conntrack_tuple.h>
++#include "ct_direction.h"
+@@ -1001,3 +1002,4 @@
+-	ok_count += flow_offload_tuple_add(offload, flow_rule[0],
+-					   FLOW_OFFLOAD_DIR_ORIGINAL);
++	if (!test_bit(CT_REPLY_ONLY, &offload->flow->flags))
++		ok_count += flow_offload_tuple_add(offload, flow_rule[0],
++						   FLOW_OFFLOAD_DIR_ORIGINAL);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+@@ -1016,1 +1018,19 @@
++	if (test_bit(CT_SOFTWARE, &offload->flow->flags)) {
++		if (!test_and_set_bit(CT_ORIGINAL_REMOVED, &offload->flow->flags))
++			flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
++		if (test_and_clear_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
++			flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
++		clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
++		return;
++	}
++
++	/* Withdraw once, even if allocating the new rules fails this time. */
++	if (test_bit(CT_REPLY_ONLY, &offload->flow->flags)) {
++		if (!test_and_set_bit(CT_ORIGINAL_REMOVED, &offload->flow->flags))
++			flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
++	} else if (test_and_clear_bit(CT_ORIGINAL_REMOVED, &offload->flow->flags)) {
++		if (test_and_clear_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
++			flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
++	}
++
+ 	err = nf_flow_offload_alloc(offload, flow_rule);
+@@ -1034 +1054,2 @@
+-	flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
++	if (!test_bit(CT_ORIGINAL_REMOVED, &offload->flow->flags))
++		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
+@@ -1055 +1076,2 @@
+-	flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0]);
++	if (!test_bit(CT_ORIGINAL_REMOVED, &offload->flow->flags))
++		flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0]);
+@@ -1145,2 +1167,34 @@
++/* Reserve NF_FLOW_PENDING before publishing a change. A busy caller keeps
++ * its sequence evidence and retries on the next payload packet.
++ */
++bool ct_ack_direction(struct nf_flowtable *table, struct flow_offload *flow, bool reply, bool software)
++{
++	struct flow_offload_work *work;
++
++	work = nf_flow_offload_work_alloc(table, flow, FLOW_CLS_REPLACE);
++	if (!work)
++		return false;
++	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DYING, &flow->flags) || test_bit(NF_FLOW_CLOSING, &flow->flags)) {
++		kfree(work);
++		clear_bit(NF_FLOW_PENDING, &flow->flags);
++		return false;
++	}
++	if (software)
++		set_bit(CT_SOFTWARE, &flow->flags);
++	else
++		clear_bit(CT_SOFTWARE, &flow->flags);
++	if (reply && !software) {
++		set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
++		set_bit(CT_REPLY_ONLY, &flow->flags);
++	} else {
++		/* Delete and stats must still see the reply until the worker withdraws it. */
++		clear_bit(CT_REPLY_ONLY, &flow->flags);
++	}
++	flow_offload_queue_work(work);
++	return true;
++}
++EXPORT_SYMBOL_GPL(ct_ack_direction);
++
+ void nf_flow_offload_add(struct nf_flowtable *flowtable,
+ 			 struct flow_offload *flow)

@@ -1,0 +1,618 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: add NPU SQM QoS hooks and meter lock
+
+Expose /sys/kernel/debug/ppe/sqm_qos to configure QDMA egress channel
+shapers, SP2+WRR6 queue scheduling, per-bank WRED enablement, per-queue
+hardware TX/drop counters, and clean reset without modifying default
+behavior when SQM is disabled.
+
+Serialize Linux RX-ring ingress meter programming with the NPU-exclusive
+meter range (IDs 64..126) via flow_offload_mutex and the shared uncached
+SHM Peterson lock at offset 0x5e6000.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -137,6 +137,7 @@ enum airoha_ppe_audit_dpi_mode {
+ };
+ 
+ #define AIROHA_NPU_AUDIT_SRAM_LOCK_OFFSET	0x520040
++#define AIROHA_NPU_SQM_METER_LOCK_OFFSET	0x5e6000
+ 
+ enum airoha_gdm_index {
+ 	AIROHA_GDM1_IDX = 1,
+@@ -807,6 +808,19 @@ struct airoha_ppe {
+ 	u32 audit_saved_cdm2_qsel6;
+ 	bool audit_qsel_saved;
+ 	bool audit_sram_sync;
++
++	u32 sqm_chan_mask[AIROHA_MAX_NUM_QDMA];
++	u32 sqm_chan_rate[AIROHA_MAX_NUM_QDMA][32];
++	u16 sqm_chan_bucket[AIROHA_MAX_NUM_QDMA][32];
++	u8 sqm_chan_mode[AIROHA_MAX_NUM_QDMA][32];
++	bool sqm_wred_saved[AIROHA_MAX_NUM_QDMA];
++	u32 sqm_saved_wred_cfg[AIROHA_MAX_NUM_QDMA];
++	u32 sqm_saved_wred_prob[AIROHA_MAX_NUM_QDMA];
++	u32 sqm_saved_dei_cfg[AIROHA_MAX_NUM_QDMA];
++	u32 sqm_saved_dei_prob[AIROHA_MAX_NUM_QDMA];
++	u32 sqm_saved_cngst_cfg[AIROHA_MAX_NUM_QDMA];
++	bool sqm_cntr_armed[AIROHA_MAX_NUM_QDMA];
++	u8 sqm_cntr_chan[AIROHA_MAX_NUM_QDMA];
+ };
+ 
+ struct airoha_eth_soc_data {
+@@ -941,6 +956,10 @@ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+ 				    struct airoha_foe_stats64 *stats);
+ int airoha_ppe_set_audit_dpi_mode(struct airoha_ppe *ppe, u32 mode);
+ 
++struct seq_file;
++int airoha_npu_sqm_qos_write(struct airoha_ppe *ppe, const char *buf);
++void airoha_npu_sqm_qos_show(struct seq_file *m, struct airoha_ppe *ppe);
++
+ #ifdef CONFIG_DEBUG_FS
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+ #else
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -13,6 +13,7 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/pcs/pcs.h>
+ #include <linux/platform_device.h>
++#include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/tcp.h>
+ #include <linux/u64_stats_sync.h>
+@@ -3628,15 +3629,12 @@ static int airoha_dev_tc_setup_qdisc_mqprio(struct net_device *dev,
+ 	return 0;
+ }
+ 
+-static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
+-					 int channel, enum tx_sched_mode mode,
+-					 const u16 *weights, u8 n_weights)
++static int airoha_qdma_set_chan_tx_sched_raw(struct airoha_qdma *qdma,
++					     int channel, enum tx_sched_mode mode,
++					     const u16 *weights, u8 n_weights)
+ {
+-	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	struct airoha_qdma *qdma;
+ 	int i;
+ 
+-	qdma = airoha_qdma_deref(dev);
+ 	for (i = 0; i < AIROHA_NUM_QOS_QUEUES; i++)
+ 		airoha_qdma_clear(qdma, REG_QUEUE_CLOSE_CFG(channel),
+ 				  TXQ_DISABLE_CHAN_QUEUE_MASK(channel, i));
+@@ -3665,6 +3663,16 @@ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
+ 	return 0;
+ }
+ 
++static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
++					 int channel, enum tx_sched_mode mode,
++					 const u16 *weights, u8 n_weights)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	return airoha_qdma_set_chan_tx_sched_raw(airoha_qdma_deref(dev),
++						 channel, mode, weights, n_weights);
++}
++
+ static int airoha_qdma_set_tx_prio_sched(struct net_device *dev, int channel)
+ {
+ 	static const u16 w[AIROHA_NUM_QOS_QUEUES] = {};
+@@ -4004,15 +4012,12 @@ static int airoha_qdma_set_trtcm_token_bucket(struct airoha_qdma *qdma,
+ 					   mode, val);
+ }
+ 
+-static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
+-					 int channel, u32 rate,
+-					 u32 bucket_size)
++static int airoha_qdma_set_tx_rate_limit_raw(struct airoha_qdma *qdma,
++					     int channel, u32 rate,
++					     u32 bucket_size)
+ {
+-	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	struct airoha_qdma *qdma;
+ 	int i, err;
+ 
+-	qdma = airoha_qdma_deref(dev);
+ 	for (i = 0; i <= TRTCM_PEAK_MODE; i++) {
+ 		err = airoha_qdma_set_trtcm_config(qdma, channel,
+ 						   REG_EGRESS_TRTCM_CFG, i,
+@@ -4029,6 +4035,16 @@ static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
+ 	return 0;
+ }
+ 
++static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
++					 int channel, u32 rate,
++					 u32 bucket_size)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	return airoha_qdma_set_tx_rate_limit_raw(airoha_qdma_deref(dev),
++						 channel, rate, bucket_size);
++}
++
+ static int airoha_tc_htb_modify_queue(struct net_device *dev,
+ 				      struct tc_htb_qopt_offload *opt)
+ {
+@@ -4096,30 +4112,414 @@ error:
+ 	return err;
+ }
+ 
++struct airoha_npu_meter_lock {
++	u32 arm_want;
++	u32 npu_want;
++	u32 turn;
++	u32 npu_active;
++};
++
++static struct airoha_npu_meter_lock __iomem *
++airoha_qdma_meter_npu_lock(struct airoha_eth *eth)
++{
++	struct airoha_npu_meter_lock __iomem *lock;
++	struct airoha_npu *npu;
++	int i;
++
++	rcu_read_lock();
++	npu = rcu_dereference(eth->npu);
++	if (!npu || !npu->binary_base || !npu->aux_mask ||
++	    npu->binary_size < AIROHA_NPU_SQM_METER_LOCK_OFFSET + sizeof(*lock)) {
++		rcu_read_unlock();
++		return NULL;
++	}
++
++	lock = npu->binary_base + AIROHA_NPU_SQM_METER_LOCK_OFFSET;
++	if (!readl(&lock->npu_active)) {
++		rcu_read_unlock();
++		return NULL;
++	}
++
++	writel(1, &lock->arm_want);
++	writel(1, &lock->turn);
++	mb();
++
++	for (i = 0; i < 500; i++) {
++		if (!readl(&lock->npu_want) || readl(&lock->turn) != 1 ||
++		    !readl(&lock->npu_active))
++			break;
++		udelay(1);
++	}
++
++	return lock;
++}
++
++static void airoha_qdma_meter_npu_unlock(struct airoha_npu_meter_lock __iomem *lock)
++{
++	if (!lock)
++		return;
++
++	wmb();
++	writel(0, &lock->arm_want);
++	rcu_read_unlock();
++}
++
+ static int airoha_qdma_set_rx_meter(struct airoha_gdm_dev *dev,
+ 				    u32 rate, u32 bucket_size,
+ 				    enum trtcm_unit_type unit_type)
+ {
++	struct airoha_npu_meter_lock __iomem *mlock;
+ 	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
+-	int i;
++	int i, err = 0;
+ 
++	mutex_lock(&flow_offload_mutex);
++	mlock = airoha_qdma_meter_npu_lock(dev->eth);
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+-		int err;
+-
+ 		if (!qdma->q_rx[i].ndesc)
+ 			continue;
+ 
+ 		err = airoha_qdma_init_rl_config(qdma, i, !!rate, unit_type);
+ 		if (err)
+-			return err;
++			break;
+ 
+ 		err = airoha_qdma_set_rl_token_bucket(qdma, i, rate,
+ 						      bucket_size);
+ 		if (err)
+-			return err;
++			break;
+ 	}
++	airoha_qdma_meter_npu_unlock(mlock);
++	mutex_unlock(&flow_offload_mutex);
+ 
+-	return 0;
++	return err;
++}
++
++#define AIROHA_SQM_CNTR_TX_BASE		16
++#define AIROHA_SQM_CNTR_DROP_BASE	24
++#define AIROHA_SQM_CNTR_SRC_TX		1
++#define AIROHA_SQM_CNTR_SRC_DROP	5
++#define AIROHA_SQM_METER_START		64
++#define AIROHA_SQM_METER_END		126
++
++static void airoha_npu_sqm_cntr_set(struct airoha_qdma *qdma, u32 slot, u32 cfg)
++{
++	airoha_qdma_wr(qdma, REG_CNTR_CFG(slot), 0);
++	airoha_qdma_wr(qdma, REG_CNTR_VAL(slot), 0);
++	if (cfg)
++		airoha_qdma_wr(qdma, REG_CNTR_CFG(slot), cfg);
++}
++
++static void airoha_npu_sqm_cntr_arm(struct airoha_ppe *ppe,
++				    struct airoha_qdma *qdma, u32 bank,
++				    u32 channel)
++{
++	int q;
++
++	for (q = 0; q < AIROHA_NUM_QOS_QUEUES; q++) {
++		u32 sel = CNTR_EN_MASK | CNTR_ALL_DSCP_RING_EN_MASK |
++			  FIELD_PREP(CNTR_CHAN_MASK, channel) |
++			  FIELD_PREP(CNTR_QUEUE_MASK, q);
++
++		airoha_npu_sqm_cntr_set(qdma, AIROHA_SQM_CNTR_TX_BASE + q,
++					sel | FIELD_PREP(CNTR_SRC_MASK,
++							 AIROHA_SQM_CNTR_SRC_TX));
++		airoha_npu_sqm_cntr_set(qdma, AIROHA_SQM_CNTR_DROP_BASE + q,
++					sel | FIELD_PREP(CNTR_SRC_MASK,
++							 AIROHA_SQM_CNTR_SRC_DROP));
++	}
++	ppe->sqm_cntr_chan[bank] = channel;
++	ppe->sqm_cntr_armed[bank] = true;
++}
++
++static void airoha_npu_sqm_cntr_disarm(struct airoha_ppe *ppe,
++				       struct airoha_qdma *qdma, u32 bank)
++{
++	int q;
++
++	if (!ppe->sqm_cntr_armed[bank])
++		return;
++
++	for (q = 0; q < AIROHA_NUM_QOS_QUEUES; q++) {
++		airoha_npu_sqm_cntr_set(qdma, AIROHA_SQM_CNTR_TX_BASE + q, 0);
++		airoha_npu_sqm_cntr_set(qdma, AIROHA_SQM_CNTR_DROP_BASE + q, 0);
++	}
++	ppe->sqm_cntr_armed[bank] = false;
++}
++
++static void airoha_npu_sqm_disable_meters(struct airoha_eth *eth)
++{
++	struct airoha_npu_meter_lock __iomem *mlock;
++	int bank, id;
++
++	mlock = airoha_qdma_meter_npu_lock(eth);
++	for (bank = 0; bank < AIROHA_MAX_NUM_QDMA; bank++) {
++		struct airoha_qdma *qdma = &eth->qdma[bank];
++
++		if (!qdma->regs)
++			continue;
++		for (id = AIROHA_SQM_METER_START; id <= AIROHA_SQM_METER_END; id++) {
++			airoha_qdma_wr(qdma, REG_TRTCM_DATA_HIGH(REG_INGRESS_TRTCM_CFG), 0);
++			airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
++						 TRTCM_MISC_MODE, 0);
++			airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
++						 TRTCM_TOKEN_RATE_MODE, 0);
++			airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
++						 TRTCM_BUCKETSIZE_SHIFT_MODE, 0);
++			airoha_qdma_set_rl_param(qdma, id, REG_INGRESS_TRTCM_CFG,
++						 TRTCM_BUCKET_COUNTER_MODE, 0);
++		}
++	}
++	airoha_qdma_meter_npu_unlock(mlock);
++}
++
++static int airoha_npu_sqm_set_wred(struct airoha_ppe *ppe, u32 bank,
++				   bool en, bool restore)
++{
++	struct airoha_qdma *qdma;
++	u32 mask, cfg;
++
++	if (bank >= AIROHA_MAX_NUM_QDMA)
++		return -EINVAL;
++	qdma = &ppe->eth->qdma[bank];
++	if (!qdma->regs)
++		return -ENODEV;
++
++	if (!ppe->sqm_wred_saved[bank]) {
++		ppe->sqm_saved_wred_cfg[bank] = airoha_qdma_rr(qdma, REG_TXQ_WRED_NORM_CFG);
++		ppe->sqm_saved_wred_prob[bank] = airoha_qdma_rr(qdma, REG_TXQ_WRED_NORM_PROB);
++		ppe->sqm_saved_dei_cfg[bank] = airoha_qdma_rr(qdma, REG_TXQ_WRED_DEI_CFG);
++		ppe->sqm_saved_dei_prob[bank] = airoha_qdma_rr(qdma, REG_TXQ_WRED_DEI_PROB);
++		ppe->sqm_saved_cngst_cfg[bank] = airoha_qdma_rr(qdma, REG_TXQ_CNGST_CFG);
++		ppe->sqm_wred_saved[bank] = true;
++	}
++
++	if (en) {
++		airoha_qdma_wr(qdma, REG_TXQ_WRED_NORM_CFG, 0x00c398a4);
++		airoha_qdma_wr(qdma, REG_TXQ_WRED_DEI_CFG, 0x00c398a4);
++		airoha_qdma_wr(qdma, REG_TXQ_WRED_NORM_PROB, 0x260d0502);
++		airoha_qdma_wr(qdma, REG_TXQ_WRED_DEI_PROB, 0x260d0502);
++		mask = TXQ_CNGST_DYN_EN | TXQ_CNGST_WRED_EN |
++		       TXQ_CNGST_CFG_TRIGGER | TXQ_CNGST_PACKET_TRIGGER |
++		       TXQ_CNGST_TIME_TRIGGER | TXQ_CNGST_TICKSEL_MASK;
++		cfg = TXQ_CNGST_DYN_EN | TXQ_CNGST_WRED_EN |
++		      TXQ_CNGST_CFG_TRIGGER | TXQ_CNGST_PACKET_TRIGGER |
++		      TXQ_CNGST_TIME_TRIGGER | FIELD_PREP(TXQ_CNGST_TICKSEL_MASK, 250);
++		airoha_qdma_rmw(qdma, REG_TXQ_CNGST_CFG, mask, cfg);
++	} else {
++		airoha_qdma_wr(qdma, REG_TXQ_WRED_NORM_CFG, ppe->sqm_saved_wred_cfg[bank]);
++		airoha_qdma_wr(qdma, REG_TXQ_WRED_DEI_CFG, ppe->sqm_saved_dei_cfg[bank]);
++		airoha_qdma_wr(qdma, REG_TXQ_WRED_NORM_PROB, ppe->sqm_saved_wred_prob[bank]);
++		airoha_qdma_wr(qdma, REG_TXQ_WRED_DEI_PROB, ppe->sqm_saved_dei_prob[bank]);
++		cfg = ppe->sqm_saved_cngst_cfg[bank];
++		airoha_qdma_wr(qdma, REG_TXQ_CNGST_CFG,
++			       restore ? cfg : cfg & ~TXQ_CNGST_WRED_EN);
++	}
++
++	return 0;
++}
++
++static int airoha_npu_sqm_parse_mode(const char *s, enum tx_sched_mode *out)
++{
++	unsigned int v;
++
++	if (!strcmp(s, "sp")) {
++		*out = TC_SCH_SP;
++		return 0;
++	}
++	if (!strcmp(s, "sp2wrr6") || !strcmp(s, "wrr6")) {
++		*out = TC_SCH_WRR6;
++		return 0;
++	}
++	if (!strcmp(s, "wrr8")) {
++		*out = TC_SCH_WRR8;
++		return 0;
++	}
++	if (kstrtouint(s, 0, &v) || v > TC_SCH_WRR2)
++		return -EINVAL;
++	*out = v;
++	return 0;
++}
++
++int airoha_npu_sqm_qos_write(struct airoha_ppe *ppe, const char *buf)
++{
++	struct airoha_eth *eth = ppe->eth;
++	char cmd[16], mode_str[16];
++	u32 bank, ch, rate_kbps, bucket_kib, en;
++	unsigned int w[AIROHA_NUM_QOS_QUEUES];
++	u16 weights[AIROHA_NUM_QOS_QUEUES] = { 1, 4, 10, 16, 24, 32, 0, 0 };
++	enum tx_sched_mode mode;
++	int n, i, err = 0;
++
++	if (sscanf(buf, "%15s", cmd) != 1)
++		return -EINVAL;
++
++	mutex_lock(&flow_offload_mutex);
++	if (!strcmp(cmd, "reset")) {
++		static const u16 zero_w[AIROHA_NUM_QOS_QUEUES] = {};
++
++		for (bank = 0; bank < AIROHA_MAX_NUM_QDMA; bank++) {
++			struct airoha_qdma *qdma = &eth->qdma[bank];
++
++			if (!qdma->regs)
++				continue;
++			for (ch = 0; ch < 32; ch++) {
++				if (!(ppe->sqm_chan_mask[bank] & BIT(ch)))
++					continue;
++				if (airoha_qdma_set_tx_rate_limit_raw(qdma, ch, 0, 0))
++					err = -EIO;
++				if (airoha_qdma_set_chan_tx_sched_raw(qdma, ch, TC_SCH_SP,
++								  zero_w,
++								  AIROHA_NUM_QOS_QUEUES))
++					err = -EIO;
++				ppe->sqm_chan_rate[bank][ch] = 0;
++				ppe->sqm_chan_bucket[bank][ch] = 0;
++				ppe->sqm_chan_mode[bank][ch] = TC_SCH_SP;
++			}
++			ppe->sqm_chan_mask[bank] = 0;
++			airoha_npu_sqm_cntr_disarm(ppe, qdma, bank);
++			if (ppe->sqm_wred_saved[bank]) {
++				airoha_npu_sqm_set_wred(ppe, bank, false, true);
++				ppe->sqm_wred_saved[bank] = false;
++			}
++		}
++		airoha_npu_sqm_disable_meters(eth);
++	} else if (!strcmp(cmd, "wred")) {
++		if (sscanf(buf, "%*s %u %u", &bank, &en) != 2) {
++			err = -EINVAL;
++			goto out;
++		}
++		err = airoha_npu_sqm_set_wred(ppe, bank, !!en, false);
++	} else if (!strcmp(cmd, "counters")) {
++		if (sscanf(buf, "%*s %u %u", &bank, &ch) != 2 ||
++		    bank >= AIROHA_MAX_NUM_QDMA || ch >= 32) {
++			err = -EINVAL;
++			goto out;
++		}
++		if (!eth->qdma[bank].regs) {
++			err = -ENODEV;
++			goto out;
++		}
++		airoha_npu_sqm_cntr_arm(ppe, &eth->qdma[bank], bank, ch);
++	} else if (!strcmp(cmd, "chan")) {
++		struct airoha_qdma *qdma;
++
++		n = sscanf(buf, "%*s %u %u %u %u %15s %u %u %u %u %u %u %u %u",
++			   &bank, &ch, &rate_kbps, &bucket_kib, mode_str,
++			   &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7]);
++		if (n < 5 || bank >= AIROHA_MAX_NUM_QDMA || ch >= 32) {
++			err = -EINVAL;
++			goto out;
++		}
++		if (airoha_npu_sqm_parse_mode(mode_str, &mode)) {
++			err = -EINVAL;
++			goto out;
++		}
++		qdma = &eth->qdma[bank];
++		if (!qdma->regs) {
++			err = -ENODEV;
++			goto out;
++		}
++		if (mode == TC_SCH_SP) {
++			memset(weights, 0, sizeof(weights));
++		} else if (n == 13) {
++			for (i = 0; i < AIROHA_NUM_QOS_QUEUES; i++)
++				weights[i] = min_t(u32, w[i], 255);
++		}
++		err = airoha_qdma_set_chan_tx_sched_raw(qdma, ch, mode, weights,
++							AIROHA_NUM_QOS_QUEUES);
++		if (err)
++			goto out;
++		ppe->sqm_chan_mask[bank] |= BIT(ch);
++		err = airoha_qdma_set_tx_rate_limit_raw(qdma, ch, rate_kbps,
++							bucket_kib << 10);
++		if (err)
++			goto out;
++		ppe->sqm_chan_rate[bank][ch] = rate_kbps;
++		ppe->sqm_chan_bucket[bank][ch] = bucket_kib;
++		ppe->sqm_chan_mode[bank][ch] = mode;
++		if (rate_kbps || mode != TC_SCH_SP)
++			airoha_npu_sqm_cntr_arm(ppe, qdma, bank, ch);
++	} else {
++		err = -EINVAL;
++	}
++
++out:
++	mutex_unlock(&flow_offload_mutex);
++	return err;
++}
++
++void airoha_npu_sqm_qos_show(struct seq_file *m, struct airoha_ppe *ppe)
++{
++	struct airoha_eth *eth = ppe->eth;
++	int i, j, q;
++	u32 bank, ch;
++
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		struct airoha_gdm_port *port = eth->ports[i];
++
++		if (!port)
++			continue;
++		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
++			struct airoha_gdm_dev *gdev = port->devs[j];
++			struct airoha_qdma *qdma;
++			struct net_device *ndev;
++
++			if (!gdev)
++				continue;
++			ndev = netdev_from_priv(gdev);
++			if (ndev->reg_state != NETREG_REGISTERED)
++				continue;
++			qdma = rcu_dereference(gdev->qdma);
++			if (!qdma)
++				continue;
++			seq_printf(m, "port %s gdm=%d qdma=%ld chan=%d\n",
++				   ndev->name, port->id,
++				   (long)(qdma - &eth->qdma[0]),
++				   port->id % AIROHA_NUM_QOS_CHANNELS);
++		}
++	}
++	rcu_read_unlock();
++
++	mutex_lock(&flow_offload_mutex);
++	for (bank = 0; bank < AIROHA_MAX_NUM_QDMA; bank++) {
++		struct airoha_qdma *qdma = &eth->qdma[bank];
++		u32 prob, cngst;
++
++		if (!qdma->regs)
++			continue;
++		prob = airoha_qdma_rr(qdma, REG_TXQ_WRED_NORM_PROB);
++		cngst = airoha_qdma_rr(qdma, REG_TXQ_CNGST_CFG);
++		seq_printf(m, "wred qdma=%u enabled=%u prob=%08x cngst=%08x\n",
++			   bank, !!(cngst & TXQ_CNGST_WRED_EN), prob, cngst);
++
++		for (ch = 0; ch < 32; ch++) {
++			if (!(ppe->sqm_chan_mask[bank] & BIT(ch)))
++				continue;
++			seq_printf(m, "chan qdma=%u ch=%u rate_kbps=%u bucket_kib=%u mode=%u\n",
++				   bank, ch, ppe->sqm_chan_rate[bank][ch],
++				   ppe->sqm_chan_bucket[bank][ch],
++				   ppe->sqm_chan_mode[bank][ch]);
++		}
++
++		if (ppe->sqm_cntr_armed[bank]) {
++			seq_printf(m, "queue_tx qdma=%u ch=%u", bank,
++				   ppe->sqm_cntr_chan[bank]);
++			for (q = 0; q < AIROHA_NUM_QOS_QUEUES; q++)
++				seq_printf(m, " %u",
++					   airoha_qdma_rr(qdma,
++							  REG_CNTR_VAL(AIROHA_SQM_CNTR_TX_BASE + q)));
++			seq_putc(m, '\n');
++
++			seq_printf(m, "queue_drop qdma=%u ch=%u", bank,
++				   ppe->sqm_cntr_chan[bank]);
++			for (q = 0; q < AIROHA_NUM_QOS_QUEUES; q++)
++				seq_printf(m, " %u",
++					   airoha_qdma_rr(qdma,
++							  REG_CNTR_VAL(AIROHA_SQM_CNTR_DROP_BASE + q)));
++			seq_putc(m, '\n');
++		}
++	}
++	mutex_unlock(&flow_offload_mutex);
+ }
+ 
+ static int airoha_tc_matchall_act_validate(struct tc_cls_matchall_offload *f)
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -286,6 +286,49 @@ static const struct file_operations airoha_ppe_debugfs_audit_dpi_fops = {
+ 	.write = airoha_ppe_debugfs_audit_dpi_write,
+ };
+ 
++static int airoha_ppe_debugfs_sqm_qos_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++
++	airoha_npu_sqm_qos_show(m, ppe);
++	return 0;
++}
++
++static int airoha_ppe_debugfs_sqm_qos_open(struct inode *inode,
++					   struct file *file)
++{
++	return single_open(file, airoha_ppe_debugfs_sqm_qos_show,
++			   inode->i_private);
++}
++
++static ssize_t airoha_ppe_debugfs_sqm_qos_write(struct file *file,
++						const char __user *user_buf,
++						size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_ppe *ppe = m->private;
++	char buf[128];
++	int err;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	err = airoha_npu_sqm_qos_write(ppe, buf);
++	return err ? err : count;
++}
++
++static const struct file_operations airoha_ppe_debugfs_sqm_qos_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_ppe_debugfs_sqm_qos_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++	.write = airoha_ppe_debugfs_sqm_qos_write,
++};
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+@@ -295,6 +332,8 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ 			    &airoha_ppe_debugfs_bind_rate_fops);
+ 	debugfs_create_file("audit_dpi_mode", 0644, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_audit_dpi_fops);
++	debugfs_create_file("sqm_qos", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_sqm_qos_fops);
+ 	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,

@@ -1,0 +1,37 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] netfilter: isolate CT lab Wi-Fi TCP reply paths
+
+--- a/nft_flow_offload.c
++++ b/nft_flow_offload.c
+@@ -23 +23,2 @@
+ };
++#include "ct_ack.h"
+@@ -119,2 +120,4 @@
++		if (routing && tcph && tcph->syn)
++			ct_ack_syn(ct, tcph);
+ 		if (unlikely(!tcph || tcph->fin || tcph->rst ||
+ 			     !nf_conntrack_tcp_established(ct)))
+@@ -174,2 +177,3 @@
+-	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
++	if (!routing || !tcph || !ct_ack_enroll(priv, flow))
++		__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+ 	ret = flow_offload_add(flowtable, flow);
+@@ -262 +264,2 @@
++	ct_ack_release(nft_expr_priv(expr));
+ 	nf_ct_netns_put(ctx->net, ctx->family);
+@@ -301,3 +304,10 @@
+ {
+-	return nft_register_expr(&nft_flow_offload_type);
++	int err = ct_ack_start();
++
++	if (err)
++		return err;
++	err = nft_register_expr(&nft_flow_offload_type);
++	if (err)
++		ct_ack_stop();
++	return err;
+ }
+@@ -307,2 +317,3 @@
+ 	nft_unregister_expr(&nft_flow_offload_type);
++	ct_ack_stop();
+ }

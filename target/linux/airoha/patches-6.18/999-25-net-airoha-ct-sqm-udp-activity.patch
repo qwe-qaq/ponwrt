@@ -1,0 +1,72 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: report occasional CT software UDP activity to Core 4
+
+Low-rate game flows can stay below the PPE binding threshold for their
+entire lifetime. After the initial DPI samples, publish only IPv4 UDP
+tuple metadata to a separate bounded ring in the prebind padding. Core 4
+owns classification and expiry. Leave the payload budget and bind rate
+alone and skip the producer on firmware without the activity handshake.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -166,3 +166,4 @@ struct airoha_prebind_seen {
+ 	unsigned long stamp;
++	unsigned long activity;
+ 	u8 count;
+ };
+@@ -261,2 +262,33 @@
++#define AIROHA_ACTIVITY_OFFSET	0x5efc00
++#define AIROHA_ACTIVITY_MAGIC	0x55445031
++#define AIROHA_ACTIVITY_CAP	32U
++
++static void airoha_udp_activity(struct airoha_npu *npu, u32 src, u32 dst,
++				u16 sport, u16 dport)
++{
++	u32 __iomem *ring, *row;
++	u32 head, gen;
++
++	lockdep_assert_held(&prebind_lock);
++	if (npu->binary_size < AIROHA_ACTIVITY_OFFSET + 1024)
++		return;
++	ring = npu->binary_base + AIROHA_ACTIVITY_OFFSET;
++	if (readl(ring) != AIROHA_ACTIVITY_MAGIC)
++		return;
++	gen = readl(ring + 1);
++	head = readl(ring + 2);
++	if (!gen || head - readl(ring + 3) >= AIROHA_ACTIVITY_CAP)
++		return;
++
++	row = ring + 5 + (head % AIROHA_ACTIVITY_CAP) * 5;
++	writel(src, row);
++	writel(dst, row + 1);
++	writel(((u32)sport << 16) | dport, row + 2);
++	writel(gen, row + 3);
++	writel(readl(ring + 4), row + 4);
++	wmb();
++	writel(head + 1, ring + 2);
++}
++
+ static void airoha_ppe_prebind_feed(struct airoha_ppe *ppe, struct sk_buff *skb,
+ 				    u32 net_off, bool local_in)
+@@ -268,2 +300,3 @@
+ 	u32 tag, hidx, widx, ridx, cap, copy_len, l4_off, l4_plen;
++	u32 src = 0, dst = 0;
+ 	u16 sport, dport, eth_proto;
+@@ -288,2 +321,4 @@
+ 		proto = iph->protocol;
++		src = ntohl(iph->saddr);
++		dst = ntohl(iph->daddr);
+ 		l4_off = net_off + iph->ihl * 4U;
+@@ -364,2 +399,8 @@
+ 		if (prebind_seen[hidx].count >= 3) {
++			if (ver == 4 && proto == IPPROTO_UDP && !local_in &&
++			    ppe == rcu_dereference(airoha_policy_ppe) &&
++			    time_after_eq(jiffies, prebind_seen[hidx].activity + msecs_to_jiffies(200))) {
++				prebind_seen[hidx].activity = jiffies;
++				airoha_udp_activity(npu, src, dst, sport, dport);
++			}
+ 			spin_unlock_bh(&prebind_lock);
+@@ -372,2 +413,3 @@
+ 		prebind_seen[hidx].stamp = jiffies;
++		prebind_seen[hidx].activity = jiffies;
+ 		prebind_seen[hidx].count = 1;

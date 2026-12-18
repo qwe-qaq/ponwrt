@@ -1,0 +1,105 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mt7915: expose per-station WED PPDU status by TID for lab tests
+
+Read the existing PID 2, format 2 reports without changing TX descriptors
+or enabling additional reports. These counters describe reports, not
+individual IP flows. The station lifetime stamp detects WCID reuse.
+Keep this experiment outside the default mt76 patch series.
+
+---
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -154,6 +154,13 @@
+ 
+ 	struct list_head rc_list;
+ 	u32 airtime_ac[8];
++	u64 wed_txs_start_ns;
++	struct {
++		atomic64_t reports;
++		atomic64_t mpdu;
++		atomic64_t retries;
++		atomic64_t failed;
++	} wed_txs[8];
+ 
+ 	int ack_signal;
+ 	struct ewma_avg_signal avg_ack_signal;
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -821,6 +821,7 @@
+ 	INIT_LIST_HEAD(&msta->wcid.poll_list);
+ 	msta->vif = mvif;
+ 	msta->wcid.sta_disabled = 1;
++	msta->wed_txs_start_ns = ktime_get_boottime_ns();
+ 	msta->wcid.idx = idx;
+ 	msta->wcid.phy_idx = ext_phy;
+ 	msta->jiffies = jiffies;
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1017,6 +1017,20 @@
+ 
+ 	msta = container_of(wcid, struct mt7915_sta, wcid);
+ 
++	if (pid == MT_PACKET_ID_WED && wcid->sta &&
++	    mtk_wed_device_active(&dev->mt76.mmio.wed) &&
++	    le32_get_bits(txs_data[0], MT_TXS0_TXS_FORMAT) == MT_TXS_PPDU_FMT) {
++		u8 tid = le32_get_bits(txs_data[0], MT_TXS0_TID);
++
++		atomic64_inc(&msta->wed_txs[tid].reports);
++		atomic64_add(le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_CNT),
++			     &msta->wed_txs[tid].mpdu);
++		atomic64_add(le32_get_bits(txs_data[7], MT_TXS7_MPDU_RETRY_CNT),
++			     &msta->wed_txs[tid].retries);
++		atomic64_add(le32_get_bits(txs_data[6], MT_TXS6_MPDU_FAIL_CNT),
++			     &msta->wed_txs[tid].failed);
++	}
++
+ 	if (pid == MT_PACKET_ID_WED)
+ 		mt76_connac2_mac_fill_txs(&dev->mt76, wcid, txs_data);
+ 	else
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -821,6 +821,34 @@
+ }
+ 
+ DEFINE_SHOW_ATTRIBUTE(mt7915_tx_stats);
++
++static void mt7915_wed_txs_sta(void *data, struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct seq_file *s = data;
++	int tid;
++
++	for (tid = 0; tid < ARRAY_SIZE(msta->wed_txs); tid++)
++		seq_printf(s, "%pM %u %llu %d %lld %lld %lld %lld\n",
++			   sta->addr, msta->wcid.idx, msta->wed_txs_start_ns,
++			   tid, atomic64_read(&msta->wed_txs[tid].reports),
++			   atomic64_read(&msta->wed_txs[tid].mpdu),
++			   atomic64_read(&msta->wed_txs[tid].retries),
++			   atomic64_read(&msta->wed_txs[tid].failed));
++}
++
++static int mt7915_wed_txs_show(struct seq_file *s, void *data)
++{
++	struct mt7915_phy *phy = s->private;
++
++	seq_puts(s, "station wcid start_ns tid reports mpdu retries failed\n");
++	ieee80211_iterate_stations_atomic(phy->mt76->hw,
++					  mt7915_wed_txs_sta, s);
++
++	return 0;
++}
++
++DEFINE_SHOW_ATTRIBUTE(mt7915_wed_txs);
+ 
+ static void
+ mt7915_hw_queue_read(struct seq_file *s, u32 size,
+@@ -1318,6 +1346,8 @@
+ 	debugfs_create_file("xmit-queues", 0400, dir, phy,
+ 			    &mt7915_xmit_queues_fops);
+ 	debugfs_create_file("tx_stats", 0400, dir, phy, &mt7915_tx_stats_fops);
++	debugfs_create_file("wed_txs_tid", 0400, dir, phy,
++			    &mt7915_wed_txs_fops);
+ 	debugfs_create_file("sys_recovery", 0600, dir, phy,
+ 			    &mt7915_sys_recovery_ops);
+ 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
+

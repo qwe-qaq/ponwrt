@@ -1,0 +1,113 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: schedule bounded TCP alongside UDP on CT
+
+Allow TCP only on the persistent path when Core 4 advertises a mixed
+candidate bitmap. Keep protocol in both NAT legs and in the lease key
+so identical TCP and UDP endpoints never share a permit or backoff.
+Use the existing bounded TCP mailbox and expose each group's protocol.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3776,6 +3776,7 @@
+ 	struct airoha_foe_ipv4_tuple orig, nat;
+ 	u64 generation;
+ 	u32 slot, stamp, qid;
++	bool tcp;
+ };
+ 
+ struct ifc_choice {
+@@ -3849,5 +3850,6 @@
+ static bool ifc_same(const struct ifc_binding *a, const struct ifc_binding *b)
+ {
+-	return a->slot == b->slot && a->generation == b->generation &&
++	return a->tcp == b->tcp && a->slot == b->slot &&
++	       a->generation == b->generation &&
+ 	       !memcmp(&a->orig, &b->orig, sizeof(a->orig)) &&
+ 	       !memcmp(&a->nat, &b->nat, sizeof(a->nat));
+@@ -3905,3 +3907,4 @@
+ 		j = found[d]++;
++		pair[j][d].tcp = ifc->tcp;
+ 		pair[j][d].slot = i;
+ 		pair[j][d].generation = ppe->slots[i].generation;
+@@ -4098,3 +4101,4 @@
+ 	if (!ifc_same(&pair[!d], &g->pair[!d]) ||
++	    pair[d].tcp != old->tcp ||
+ 	    memcmp(&pair[d].orig, &old->orig, sizeof(old->orig)) ||
+ 	    memcmp(&pair[d].nat, &old->nat, sizeof(old->nat)))
+@@ -4115,2 +4119,14 @@
+ static int ifc_install(struct airoha_ifc *ifc, bool down);
++
++static bool ifc_same_key(const struct ifc_binding *a, const struct ifc_binding *b)
++{
++	return a->tcp == b->tcp && !memcmp(&a->orig, &b->orig, sizeof(a->orig));
++}
++
++static bool ifc_nat_pair(const struct ifc_binding *up, const struct ifc_binding *down)
++{
++	return up->tcp == down->tcp &&
++	       ifc_reverse(&up->orig, &down->nat) &&
++	       ifc_reverse(&up->nat, &down->orig);
++}
+ 
+@@ -4125,2 +4141,3 @@
+ 	u32 seq, i, j, n = 0, gen, pressure;
++	bool allow_tcp;
+ 
+@@ -4136,2 +4153,4 @@
+-	pressure = readl(map + 3) & p->mask;
++	pressure = readl(map + 3);
++	allow_tcp = p->persistent && (pressure & BIT(2));
++	pressure &= p->mask;
+ 	if (!seq || seq == p->scan)
+@@ -4183,3 +4202,3 @@
+-		    !(e->ib1 & AIROHA_FOE_IB1_BIND_UDP) ||
++		    (!allow_tcp && !(e->ib1 & AIROHA_FOE_IB1_BIND_UDP)) ||
+ 		    (e->ib1 & (AIROHA_FOE_IB1_BIND_PPPOE | AIROHA_FOE_IB1_BIND_VLAN_LAYER)) ||
+ 		    (e->ipv4.data & AIROHA_FOE_DPI) || FIELD_GET(AIROHA_FOE_IB2_DSCP, e->ipv4.ib2) ||
+@@ -4192,3 +4211,4 @@
+ 		b = &p->rows[n];
++		b->tcp = !(e->ib1 & AIROHA_FOE_IB1_BIND_UDP);
+ 		p->down[n++] = pse == 9;
+ 		b->slot = i;
+@@ -4204,5 +4224,5 @@
+ 	for (i = 0; i < n; i++)
+ 		for (j = 0; j < i; j++)
+-			if (!memcmp(&p->rows[i].orig, &p->rows[j].orig, sizeof(p->rows[i].orig)))
++			if (ifc_same_key(&p->rows[i], &p->rows[j]))
+ 				return -ESTALE;
+ 	p->eligible = 0;
+@@ -4216,6 +4236,5 @@
+ 			struct ifc_choice *c;
+ 
+-			if (!p->down[j] || !ifc_reverse(&up->orig, &down->nat) ||
+-			    !ifc_reverse(&up->nat, &down->orig))
++			if (!p->down[j] || !ifc_nat_pair(up, down))
+ 				continue;
+ 			c = &p->choices[p->eligible++];
+@@ -4231,5 +4250,5 @@
+ static bool ifc_tuple_pair(const struct ifc_binding *a, const struct ifc_binding *b)
+ {
+-	return !memcmp(&a->orig, &b->orig, sizeof(a->orig)) &&
++	return ifc_same_key(a, b) &&
+ 	       !memcmp(&a->nat, &b->nat, sizeof(a->nat));
+ }
+@@ -4301,3 +4320,4 @@
+ 	g->automatic = true;
+-	g->bounded = g->tcp = g->migrated = false;
++	g->bounded = g->tcp = g->pair[0].tcp;
++	g->migrated = false;
+ 	g->samples = g->retries = 0;
+@@ -4398,3 +4418,7 @@
+ 	ifc_publish(g, box, g->lease, w);
++	if (g->tcp) {
++		memcpy(g->raw, w, sizeof(g->raw));
++		g->raw_ms = readl(box + 3);
++	}
+ 	g->samples++;
+ 	spin_unlock_bh(&ppe_lock);
+@@ -4915,3 +4939,4 @@
+ 		if (ifc->pool && ifc->pool->mask)
+-			seq_printf(s, " peersamples=%u", g->samples);
++			seq_printf(s, " peersamples=%u peertcp=%u",
++				   g->samples, g->tcp);
+ 		box = ifc_box(g);

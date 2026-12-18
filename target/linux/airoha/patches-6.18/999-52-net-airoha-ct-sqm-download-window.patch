@@ -1,0 +1,47 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: expose CT SQM download headroom to Wi-Fi ACK control
+
+Core 4 publishes the eligible SQM generation in the first spare stats
+word. Keep the conservative station budget while the policy is changing,
+the meter is pending or a game is active. Older firmware leaves it zero.
+
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -92,3 +92,4 @@
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA) || IS_MODULE(CONFIG_NET_AIROHA))
++bool airoha_ppe_wifi_download_ready(void);
+ struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev);
+ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -184,4 +184,30 @@
+ static struct airoha_ppe __rcu *airoha_policy_ppe;
+ 
++bool airoha_ppe_wifi_download_ready(void)
++{
++	struct airoha_ppe *ppe;
++	struct airoha_npu *npu;
++	u32 __iomem *cfg, *stats;
++	bool ready = false;
++	u32 gen;
++
++	rcu_read_lock();
++	ppe = rcu_dereference(airoha_policy_ppe);
++	if (!ppe)
++		goto out;
++	npu = rcu_dereference(ppe->audit_npu);
++	if (!npu || !npu->binary_base || !npu->aux_mask || npu->binary_size < 0x5e7100)
++		goto out;
++	cfg = npu->binary_base + 0x5e6010;
++	stats = npu->binary_base + 0x5e7000;
++	gen = readl(stats + 47);
++	ready = gen && readl(cfg + 1) && readl(stats) && readl(stats + 1) == gen &&
++		!readl(stats + 2) && !readl(stats + 44) && readl(cfg) == gen;
++out:
++	rcu_read_unlock();
++	return ready;
++}
++EXPORT_SYMBOL_GPL(airoha_ppe_wifi_download_ready);
++
+ static void airoha_retire_policy(struct airoha_npu *npu, u32 src, u16 sport,
+ 				u32 dst, u16 dport, u8 proto)

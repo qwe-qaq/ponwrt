@@ -1,0 +1,175 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: add an opt-in persistent CT IFC scheduler
+
+Separate service ownership from bounded lab commands. Require the active
+SQM generation, Core 4 bitmap and wired WAN profile before enabling.
+Revoke both leases on candidate overflow and retry after 5 to 30 seconds.
+Stop on configuration, device or measurement errors as in the timed path.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3792,7 +3792,8 @@
+ 	u32 mask, gen, scan, missed, previous, preferred, overflow;
+ 	u32 eligible, waiting, measured, maxwait, rotations;
+ 	unsigned long until, slice;
+-	bool shared;
++	bool shared, persistent;
++	u32 retry_ms;
+ 	struct {
+ 		struct ifc_binding key;
+ 		unsigned long until;
+@@ -4408,15 +4409,21 @@
+ 	struct ifc_choice *c;
+ 	int err, i, victim;
+ 
+-	if (time_after_eq(jiffies, p->until) || ifc->stopping)
++	if ((!p->persistent && time_after_eq(jiffies, p->until)) || ifc->stopping)
+ 		goto finish;
+ 	err = ifc_candidates(ifc, p);
+ 	if (err == -EAGAIN && ++p->missed < 3) {
+ 		schedule_delayed_work(&ifc->work, msecs_to_jiffies(50));
+ 		return;
+ 	}
+-	if (err == -ENOSPC)
++	if (err == -ENOSPC) {
+ 		p->overflow++;
++		if (p->persistent) {
++			p->retry_ms = p->retry_ms ? min(p->retry_ms * 2, 30000U) : 5000;
++			goto rearm;
++		}
++	}
++	p->retry_ms = 0;
+ 	if (err == -ENODATA)
+ 		goto rearm;
+ 	if (err)
+@@ -4535,7 +4542,7 @@
+ 	p->missed = p->eligible = p->waiting = p->measured = p->previous = 0;
+ 	ifc->arming = true;
+ next:
+-	schedule_delayed_work(&ifc->work, msecs_to_jiffies(510));
++	schedule_delayed_work(&ifc->work, msecs_to_jiffies(p->retry_ms ?: 510));
+ 	return;
+ fail:
+ 	ifc->failures++;
+@@ -4545,7 +4552,8 @@
+ finish:
+ 	if (ifc->active)
+ 		ifc_stop(ifc);
+-	p->mask = p->waiting = p->eligible = p->measured = 0;
++	p->mask = p->waiting = p->eligible = p->measured = p->retry_ms = 0;
++	p->persistent = false;
+ 	ifc->arming = false;
+ }
+ 
+@@ -4737,9 +4745,33 @@
+ 	return -EIO;
+ }
+ 
+-static int ifc_set(void *data, u64 value)
+-{
+-	struct airoha_ifc *ifc = data;
++/* Check the ABI4 config, active generation and Core 4 map before taking
++ * ownership. The service must first disable duration-based demotion.
++ */
++static bool ifc_auto_ready(struct airoha_ifc *ifc, u32 gen)
++{
++	u32 __iomem *box = ifc_box(ifc);
++	u32 __iomem *cfg, *stats, *map;
++	struct airoha_npu *npu;
++	u32 seq;
++
++	npu = rcu_dereference_protected(ifc->ppe->audit_npu,
++				       lockdep_is_held(&flow_offload_mutex));
++	if (!box || !npu || npu->binary_size < 0x61f010 ||
++	    !READ_ONCE(ifc->ppe->hw_initialized))
++		return false;
++	cfg = npu->binary_base + 0x5e6010; /* npu_sqm_cfg.gen */
++	stats = npu->binary_base + 0x5e7000;
++	map = npu->binary_base + 0x61e000;
++	seq = readl(map + 1);
++	return seq && readl(map) == 0x49464d31 && readl(map + 2) == gen &&
++	       readl(cfg + 1) && !readl(cfg + 9) && readl(cfg + 12) == 1 &&
++	       readl(stats) && readl(stats + 1) == gen && readl(map + 1) == seq &&
++	       ifc_policy_gen(box) == gen;
++}
++
++static int ifc_configure(struct airoha_ifc *ifc, u64 value, bool persistent)
++{
+ 	int err = 0;
+ 
+ 	mutex_lock(&flow_offload_mutex);
+@@ -4747,8 +4779,13 @@
+ 		err = -EIO;
+ 	else if (value > 15)
+ 		err = -EINVAL;
++	else if (ifc->pool && ifc->pool->persistent != persistent &&
++		 (ifc->active || ifc->arming))
++		err = persistent && !value ? 0 : -EBUSY;
+ 	else if (!value) {
+ 		if (ifc->pool) {
++			ifc->pool->persistent = false;
++			ifc->pool->retry_ms = 0;
+ 			ifc->pool->mask = ifc->pool->eligible = 0;
+ 			ifc->pool->waiting = ifc->pool->measured = 0;
+ 		}
+@@ -4763,8 +4800,11 @@
+ 
+ 		if (!p || !gen || !ifc_box(ifc + 1)) {
+ 			err = -ENODEV;
++		} else if (persistent && !ifc_auto_ready(ifc, gen)) {
++			err = -EAGAIN;
+ 		} else {
+ 			memset(p, 0, sizeof(*p));
++			p->persistent = persistent;
+ 			p->mask = value - 12;
+ 			p->gen = gen;
+ 			p->until = jiffies + 60 * HZ;
+@@ -4812,7 +4852,30 @@
+ 	mutex_unlock(&flow_offload_mutex);
+ 	return err;
+ }
++
++static int ifc_set(void *data, u64 value)
++{
++	return ifc_configure(data, value, false);
++}
+ DEFINE_DEBUGFS_ATTRIBUTE(ifc_control, NULL, ifc_set, "%llu\n");
++
++static int ifc_auto_set(void *data, u64 value)
++{
++	if (value > 1)
++		return -EINVAL;
++	return ifc_configure(data, value ? 15 : 0, true);
++}
++
++static int ifc_auto_get(void *data, u64 *value)
++{
++	struct airoha_ifc *ifc = data;
++
++	mutex_lock(&flow_offload_mutex);
++	*value = ifc->pool && ifc->pool->persistent && ifc->pool->mask;
++	mutex_unlock(&flow_offload_mutex);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(ifc_auto_control, ifc_auto_get, ifc_auto_set, "%llu\n");
+ 
+ static int ifc_status_show(struct seq_file *s, void *unused)
+ {
+@@ -4842,6 +4905,7 @@
+ 	if (ifc->pool && (ifc->pool->mask || ifc->pool->overflow)) {
+ 		struct ifc_pool *p = ifc->pool;
+ 
++		seq_printf(s, " persistent=%u retryms=%u", p->persistent, p->retry_ms);
+ 		seq_printf(s, " scheduler=%u eligible=%u waiting=%u measured=%u maxwait=%u rotations=%u overflow=%u",
+ 			   p->mask, p->eligible, p->waiting, p->measured, p->maxwait, p->rotations, p->overflow);
+ 	}
+@@ -4956,6 +5020,9 @@
+ 			}
+ 			INIT_DELAYED_WORK(&ifc->work, ifc_tick);
+ 			debugfs_create_file("ifc_test", 0200, ppe->debugfs_dir, ifc, &ifc_control);
++			if (ifc->pool)
++				debugfs_create_file("ifc_auto", 0600, ppe->debugfs_dir, ifc,
++						    &ifc_auto_control);
+ 			debugfs_create_file("ifc_status", 0400, ppe->debugfs_dir, ifc, &ifc_status_fops);
+ 		}
+ 	}

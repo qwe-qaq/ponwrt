@@ -1,0 +1,400 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: feed pre-bind client first packets to NPU Core 5
+
+PPE hardware binds flows only after bind_rate packets (default 30),
+nf_flow_table software offload bypasses NF_INET_FORWARD immediately after
+the TCP 3-way handshake, and MT7916 98K Wi-Fi RX (TDMA TX1) does not emit
+CRSN 0x1b copies on the uplink FOE path. As a result, TLS ClientHello,
+HTTP Host, QUIC Initial, DNS queries and short wireless/wired flows
+finish before PPE DPI marking takes effect.
+
+When audit_dpi_mode is non-zero, register a lightweight Netfilter
+NF_INET_FORWARD + NF_INET_LOCAL_IN (UDP/53) hook plus a single RCU tap
+in nf_flow_offload_ip{,v6}_hook() (before SNAT) that copies at most the
+first 3 non-empty L4-payload packets of each new LAN client flow into
+the uncached NPU SHM pre-bind ring at offset 0x5e8000 for NPU Core 5 to
+parse and Core 6 to classify. Zero L7 parsing runs on ARM64, steady-state
+hardware-offloaded flows bypass ARM64 completely, and all hooks are
+unregistered when audit_dpi_mode is 0.
+
+---
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -510,4 +510,7 @@ extern const struct nf_defrag_hook __rcu *nf_defrag_v6_hook;
+  * Can't be pernet due to NETLINK_LISTEN_ALL_NSID setsockopt flag.
+  */
+ extern u8 nf_ctnetlink_has_listener;
++
++typedef void (*nf_flow_prebind_tap_t)(struct sk_buff *skb, u32 offset);
++extern nf_flow_prebind_tap_t __rcu nf_flow_prebind_tap;
+ #endif /*__LINUX_NETFILTER_H*/
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -807,3 +807,6 @@ err:
+ 	unregister_pernet_subsys(&netfilter_net_ops);
+ 	return ret;
+ }
++
++nf_flow_prebind_tap_t __rcu nf_flow_prebind_tap __read_mostly;
++EXPORT_SYMBOL_GPL(nf_flow_prebind_tap);
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -457,6 +457,13 @@ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+ 	if (!tuplehash)
+ 		return NF_ACCEPT;
+ 
++	if (unlikely(rcu_access_pointer(nf_flow_prebind_tap))) {
++		nf_flow_prebind_tap_t tap = rcu_dereference(nf_flow_prebind_tap);
++
++		if (tap)
++			tap(skb, ctx.offset);
++	}
++
+ 	ret = nf_flow_offload_forward(&ctx, flow_table, tuplehash, skb);
+ 	if (ret < 0)
+ 		return NF_DROP;
+@@ -773,6 +780,13 @@ nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
+ 	if (tuplehash == NULL)
+ 		return NF_ACCEPT;
+ 
++	if (unlikely(rcu_access_pointer(nf_flow_prebind_tap))) {
++		nf_flow_prebind_tap_t tap = rcu_dereference(nf_flow_prebind_tap);
++
++		if (tap)
++			tap(skb, ctx.offset);
++	}
++
+ 	ret = nf_flow_offload_ipv6_forward(&ctx, flow_table, tuplehash, skb);
+ 	if (ret < 0)
+ 		return NF_DROP;
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -138,6 +138,7 @@ enum airoha_ppe_audit_dpi_mode {
+ 
+ #define AIROHA_NPU_AUDIT_SRAM_LOCK_OFFSET	0x520040
+ #define AIROHA_NPU_SQM_METER_LOCK_OFFSET	0x5e6000
++#define AIROHA_NPU_AUDIT_PREBIND_OFFSET		0x5e8000
+ 
+ enum airoha_gdm_index {
+ 	AIROHA_GDM1_IDX = 1,
+@@ -809,6 +810,9 @@ struct airoha_ppe {
+ 	bool audit_qsel_saved;
+ 	bool audit_sram_sync;
+ 
++	bool prebind_hooks_registered;
++	struct airoha_npu __rcu *audit_npu;
++
+ 	u32 sqm_chan_mask[AIROHA_MAX_NUM_QDMA];
+ 	u32 sqm_chan_rate[AIROHA_MAX_NUM_QDMA][32];
+ 	u16 sqm_chan_bucket[AIROHA_MAX_NUM_QDMA][32];
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -11,6 +11,8 @@
+ #include <linux/seq_file.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
++#include <linux/netfilter.h>
++#include <linux/netfilter_ipv4.h>
+ #include <linux/platform_device.h>
+ #include <linux/rhashtable.h>
+ #include <linux/tcp.h>
+@@ -162,6 +164,216 @@ static bool airoha_ppe_should_mark_dpi(struct airoha_ppe *ppe,
+ 	return false;
+ }
+ 
++#define AIROHA_PREBIND_CAP		20U
++#define AIROHA_PREBIND_DATA_MAX		1528U
++#define AIROHA_PREBIND_SEEN_CAP		256U
++
++struct airoha_npu_prebind_hdr {
++	u32 write_idx;
++	u32 read_idx;
++	u32 capacity;
++	u32 dropped;
++	u32 fed_pkts;
++	u32 consumed_pkts;
++	u32 reserved[10];
++};
++
++struct airoha_npu_prebind_slot {
++	u32 seq;
++	u16 pkt_len;
++	u8 sport;
++	u8 flags;
++	u8 data[AIROHA_PREBIND_DATA_MAX];
++};
++
++struct airoha_prebind_seen {
++	u32 tag;
++	unsigned long stamp;
++	u8 count;
++};
++
++static DEFINE_SPINLOCK(prebind_lock);
++static struct airoha_prebind_seen prebind_seen[AIROHA_PREBIND_SEEN_CAP];
++static u8 prebind_tmp[AIROHA_PREBIND_DATA_MAX];
++static struct airoha_ppe __rcu *airoha_prebind_ppe;
++
++static bool airoha_is_lan_v4(__be32 ip)
++{
++	u32 h = ntohl(ip);
++	u32 b0 = h >> 24;
++	u32 b1 = (h >> 16) & 0xffU;
++
++	return b0 == 10U || (b0 == 192U && b1 == 168U) ||
++	       (b0 == 172U && b1 >= 16U && b1 <= 31U);
++}
++
++static void airoha_ppe_prebind_feed(struct airoha_ppe *ppe, struct sk_buff *skb,
++				    u32 net_off, bool local_in)
++{
++	struct airoha_npu_prebind_hdr __iomem *phdr;
++	struct airoha_npu_prebind_slot __iomem *slots, __iomem *sl;
++	struct airoha_npu *npu;
++	u32 mode = READ_ONCE(ppe->audit_dpi_mode);
++	u32 tag, hidx, widx, ridx, cap, copy_len, l4_off, l4_plen;
++	u16 sport, dport, eth_proto;
++	u8 proto, ver;
++	u8 hdr_buf[14];
++
++	if (mode == AIROHA_PPE_AUDIT_DPI_OFF || !skb || skb->len <= net_off + 20U)
++		return;
++
++	if (skb_copy_bits(skb, net_off, &ver, 1))
++		return;
++	ver >>= 4;
++
++	if (ver == 4U) {
++		struct iphdr _iph, *iph;
++
++		iph = skb_header_pointer(skb, net_off, sizeof(_iph), &_iph);
++		if (!iph || iph->ihl < 5 || (iph->frag_off & htons(IP_MF | IP_OFFSET)))
++			return;
++		if (!airoha_is_lan_v4(iph->saddr))
++			return;
++		proto = iph->protocol;
++		l4_off = net_off + iph->ihl * 4U;
++		eth_proto = ETH_P_IP;
++		tag = jhash_3words((__force u32)iph->saddr, (__force u32)iph->daddr, proto, 0);
++	} else if (ver == 6U) {
++		struct ipv6hdr _ip6, *ip6;
++
++		ip6 = skb_header_pointer(skb, net_off, sizeof(_ip6), &_ip6);
++		if (!ip6 || (ip6->saddr.s6_addr[0] == 0xfe && (ip6->saddr.s6_addr[1] & 0xc0) == 0x80))
++			return;
++		proto = ip6->nexthdr;
++		l4_off = net_off + sizeof(*ip6);
++		eth_proto = ETH_P_IPV6;
++		tag = jhash_3words((__force u32)ip6->saddr.s6_addr32[3],
++				   (__force u32)ip6->daddr.s6_addr32[3], proto, 1);
++	} else {
++		return;
++	}
++
++	if (proto == IPPROTO_TCP) {
++		struct tcphdr _th, *th;
++		u32 doff;
++
++		th = skb_header_pointer(skb, l4_off, sizeof(_th), &_th);
++		if (!th)
++			return;
++		doff = th->doff * 4U;
++		if (doff < sizeof(*th) || skb->len <= l4_off + doff)
++			return;
++		sport = ntohs(th->source);
++		dport = ntohs(th->dest);
++		l4_plen = skb->len - l4_off - doff;
++	} else if (proto == IPPROTO_UDP) {
++		struct udphdr _uh, *uh;
++
++		uh = skb_header_pointer(skb, l4_off, sizeof(_uh), &_uh);
++		if (!uh || skb->len <= l4_off + sizeof(*uh))
++			return;
++		sport = ntohs(uh->source);
++		dport = ntohs(uh->dest);
++		l4_plen = skb->len - l4_off - sizeof(*uh);
++	} else {
++		return;
++	}
++
++	if (!l4_plen)
++		return;
++
++	if (local_in) {
++		if (proto != IPPROTO_UDP || dport != 53)
++			return;
++	} else if (mode == AIROHA_PPE_AUDIT_DPI_L7_PORTS &&
++		   !airoha_ppe_audit_port_match(dport)) {
++		return;
++	}
++
++	tag = jhash_2words(tag, ((u32)sport << 16) | dport, 0x9e3779b9U);
++	hidx = tag & (AIROHA_PREBIND_SEEN_CAP - 1U);
++
++	rcu_read_lock();
++	npu = rcu_dereference(ppe->eth->npu);
++	if (!npu)
++		npu = rcu_dereference(ppe->audit_npu);
++	if (!npu || !npu->binary_base || !npu->aux_mask ||
++	    npu->binary_size < AIROHA_NPU_AUDIT_PREBIND_OFFSET +
++			       sizeof(*phdr) + AIROHA_PREBIND_CAP * sizeof(*sl)) {
++		rcu_read_unlock();
++		return;
++	}
++
++	phdr = npu->binary_base + AIROHA_NPU_AUDIT_PREBIND_OFFSET;
++	slots = (struct airoha_npu_prebind_slot __iomem *)(phdr + 1);
++
++	spin_lock_bh(&prebind_lock);
++	if (prebind_seen[hidx].tag == tag &&
++	    time_before(jiffies, prebind_seen[hidx].stamp + 60 * HZ)) {
++		if (prebind_seen[hidx].count >= 3) {
++			spin_unlock_bh(&prebind_lock);
++			rcu_read_unlock();
++			return;
++		}
++		prebind_seen[hidx].count++;
++	} else {
++		prebind_seen[hidx].tag = tag;
++		prebind_seen[hidx].stamp = jiffies;
++		prebind_seen[hidx].count = 1;
++	}
++
++	cap = readl(&phdr->capacity);
++	if (cap == AIROHA_PREBIND_CAP) {
++		widx = readl(&phdr->write_idx);
++		ridx = readl(&phdr->read_idx);
++		if ((u32)(widx - ridx) >= cap) {
++			writel(readl(&phdr->dropped) + 1U, &phdr->dropped);
++		} else {
++			copy_len = min_t(u32, skb->len - net_off, AIROHA_PREBIND_DATA_MAX - 14U);
++			memset(hdr_buf, 0, sizeof(hdr_buf));
++			hdr_buf[12] = eth_proto >> 8;
++			hdr_buf[13] = eth_proto & 0xffU;
++			memcpy(prebind_tmp, hdr_buf, 14U);
++			if (!skb_copy_bits(skb, net_off, prebind_tmp + 14U, copy_len)) {
++				sl = &slots[widx % cap];
++				writel(0, &sl->seq);
++				wmb();
++				writew((u16)(copy_len + 14U), &sl->pkt_len);
++				writeb(0xfe, &sl->sport);
++				writeb(0, &sl->flags);
++				memcpy_toio(sl->data, prebind_tmp, copy_len + 14U);
++				wmb();
++				writel(widx + 1U, &sl->seq);
++				wmb();
++				writel(widx + 1U, &phdr->write_idx);
++				writel(readl(&phdr->fed_pkts) + 1U, &phdr->fed_pkts);
++			}
++		}
++	}
++	spin_unlock_bh(&prebind_lock);
++	rcu_read_unlock();
++}
++
++static unsigned int airoha_ppe_prebind_hook(void *priv, struct sk_buff *skb,
++					    const struct nf_hook_state *state)
++{
++	airoha_ppe_prebind_feed(priv, skb, 0U, state->hook == NF_INET_LOCAL_IN);
++	return NF_ACCEPT;
++}
++
++static void airoha_ppe_flowtable_tap(struct sk_buff *skb, u32 offset)
++{
++	struct airoha_ppe *ppe;
++
++	rcu_read_lock();
++	ppe = rcu_dereference(airoha_prebind_ppe);
++	if (ppe)
++		airoha_ppe_prebind_feed(ppe, skb, offset, false);
++	rcu_read_unlock();
++}
++
++static struct nf_hook_ops airoha_prebind_ops[2];
++
+ static void airoha_intra_evict(struct airoha_ppe *ppe, u32 hash);
+ static void airoha_intra_nf_replace(struct airoha_ppe *ppe,
+ 				    struct airoha_foe_entry *entry);
+@@ -3426,6 +3640,34 @@ int airoha_ppe_set_audit_dpi_mode(struct airoha_ppe *ppe, u32 mode)
+ 		WRITE_ONCE(ppe->audit_sram_sync, true);
+ 		WRITE_ONCE(ppe->audit_dpi_mode, mode);
+ 		spin_unlock_bh(&ppe_lock);
++
++		mutex_lock(&flow_offload_mutex);
++		if (!rcu_access_pointer(ppe->audit_npu)) {
++			struct airoha_npu *npu = airoha_npu_get(eth->dev);
++
++			if (!IS_ERR_OR_NULL(npu))
++				rcu_assign_pointer(ppe->audit_npu, npu);
++		}
++		if (!ppe->prebind_hooks_registered) {
++			airoha_prebind_ops[0].hook = airoha_ppe_prebind_hook;
++			airoha_prebind_ops[0].priv = ppe;
++			airoha_prebind_ops[0].pf = NFPROTO_INET;
++			airoha_prebind_ops[0].hooknum = NF_INET_FORWARD;
++			airoha_prebind_ops[0].priority = NF_IP_PRI_FIRST;
++			airoha_prebind_ops[1].hook = airoha_ppe_prebind_hook;
++			airoha_prebind_ops[1].priv = ppe;
++			airoha_prebind_ops[1].pf = NFPROTO_INET;
++			airoha_prebind_ops[1].hooknum = NF_INET_LOCAL_IN;
++			airoha_prebind_ops[1].priority = NF_IP_PRI_FIRST;
++			rcu_assign_pointer(airoha_prebind_ppe, ppe);
++			rcu_assign_pointer(nf_flow_prebind_tap, airoha_ppe_flowtable_tap);
++			if (!nf_register_net_hooks(&init_net, airoha_prebind_ops,
++						   ARRAY_SIZE(airoha_prebind_ops)))
++				ppe->prebind_hooks_registered = true;
++			else
++				rcu_assign_pointer(nf_flow_prebind_tap, NULL);
++		}
++		mutex_unlock(&flow_offload_mutex);
+ 		return 0;
+ 	}
+ 
+@@ -3435,6 +3677,23 @@ int airoha_ppe_set_audit_dpi_mode(struct airoha_ppe *ppe, u32 mode)
+ 	if (prev != AIROHA_PPE_AUDIT_DPI_OFF)
+ 		airoha_ppe_clear_all_dpi(ppe);
+ 
++	mutex_lock(&flow_offload_mutex);
++	if (ppe->prebind_hooks_registered) {
++		rcu_assign_pointer(nf_flow_prebind_tap, NULL);
++		rcu_assign_pointer(airoha_prebind_ppe, NULL);
++		nf_unregister_net_hooks(&init_net, airoha_prebind_ops,
++					ARRAY_SIZE(airoha_prebind_ops));
++		ppe->prebind_hooks_registered = false;
++	}
++	if (rcu_access_pointer(ppe->audit_npu)) {
++		struct airoha_npu *npu = rcu_replace_pointer(ppe->audit_npu, NULL,
++							     lockdep_is_held(&flow_offload_mutex));
++		synchronize_rcu();
++		if (npu)
++			airoha_npu_put(npu);
++	}
++	mutex_unlock(&flow_offload_mutex);
++
+ 	spin_lock_bh(&ppe_lock);
+ 	if (ppe->audit_qsel_saved) {
+ 		airoha_fe_wr(eth, REG_CDM_CRSN_QSEL(1, CRSN_27 >> 2),
+@@ -3451,6 +3710,23 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
+ {
+ 	struct airoha_ppe *ppe = eth->ppe;
+ 
++	mutex_lock(&flow_offload_mutex);
++	if (ppe->prebind_hooks_registered) {
++		rcu_assign_pointer(nf_flow_prebind_tap, NULL);
++		rcu_assign_pointer(airoha_prebind_ppe, NULL);
++		nf_unregister_net_hooks(&init_net, airoha_prebind_ops,
++					ARRAY_SIZE(airoha_prebind_ops));
++		ppe->prebind_hooks_registered = false;
++	}
++	if (rcu_access_pointer(ppe->audit_npu)) {
++		struct airoha_npu *npu = rcu_replace_pointer(ppe->audit_npu, NULL,
++							     lockdep_is_held(&flow_offload_mutex));
++		synchronize_rcu();
++		if (npu)
++			airoha_npu_put(npu);
++	}
++	mutex_unlock(&flow_offload_mutex);
++
+ 	spin_lock_bh(&ppe_lock);
+ 	ppe->intra_stopping = true;
+ 	WRITE_ONCE(ppe->audit_dpi_mode, AIROHA_PPE_AUDIT_DPI_OFF);

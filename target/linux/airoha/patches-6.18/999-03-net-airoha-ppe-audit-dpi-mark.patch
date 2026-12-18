@@ -1,0 +1,416 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: add debugfs-controlled PPE FOE DPI audit marking
+
+Add /sys/kernel/debug/ppe/audit_dpi_mode (0=off, 1=L7 ports 53/80/443/
+8080/8443, 2=all bound L4 flows) to set AIROHA_FOE_DPI on newly bound
+PPE FOE entries, route CRSN=0x1b PCE copies to the NPU-owned RX16 ring,
+and serialize PPE SRAM MMIO accesses against NPU Core 5 DPI auto-clear
+via a bounded uncached SHM lock while audit mode is active.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -118,6 +118,7 @@
+ 	CDM_CRSN_QSEL_Q5 = 5,
+ 	CDM_CRSN_QSEL_Q6 = 6,
+ 	CDM_CRSN_QSEL_Q15 = 15,
++	CDM_CRSN_QSEL_Q16 = 16,
+ };
+ 
+ enum {
+@@ -126,8 +127,17 @@
+ 	CRSN_22 = 0x16, /* hit bind and force route to CPU */
+ 	CRSN_24 = 0x18,
+ 	CRSN_25 = 0x19,
++	CRSN_27 = 0x1b, /* PCE DPI copy */
+ };
+ 
++enum airoha_ppe_audit_dpi_mode {
++	AIROHA_PPE_AUDIT_DPI_OFF = 0,
++	AIROHA_PPE_AUDIT_DPI_L7_PORTS = 1,
++	AIROHA_PPE_AUDIT_DPI_ALL = 2,
++};
++
++#define AIROHA_NPU_AUDIT_SRAM_LOCK_OFFSET	0x520040
++
+ enum airoha_gdm_index {
+ 	AIROHA_GDM1_IDX = 1,
+ 	AIROHA_GDM2_IDX = 2,
+@@ -791,6 +801,12 @@
+ 
+ 	struct dentry *debugfs_dir;
+ 	bool hw_initialized;
++
++	u32 audit_dpi_mode;
++	u32 audit_saved_cdm1_qsel6;
++	u32 audit_saved_cdm2_qsel6;
++	bool audit_qsel_saved;
++	bool audit_sram_sync;
+ };
+ 
+ struct airoha_eth_soc_data {
+@@ -923,6 +939,7 @@
+ 						  u32 hash);
+ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+ 				    struct airoha_foe_stats64 *stats);
++int airoha_ppe_set_audit_dpi_mode(struct airoha_ppe *ppe, u32 mode);
+ 
+ #ifdef CONFIG_DEBUG_FS
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -29,6 +29,105 @@
+ DEFINE_MUTEX(flow_offload_mutex);
+ static DEFINE_SPINLOCK(ppe_lock);
+ 
++struct airoha_npu_sram_lock {
++	u32 arm_want;
++	u32 npu_want;
++	u32 turn;
++	u32 npu_active;
++};
++
++static_assert(offsetof(struct airoha_foe_entry, ipv4.data) == 40);
++static_assert(offsetof(struct airoha_foe_entry, ipv6.data) == 40);
++
++static struct airoha_npu_sram_lock __iomem *
++airoha_ppe_sram_npu_lock(struct airoha_ppe *ppe)
++{
++	struct airoha_npu_sram_lock __iomem *lock;
++	struct airoha_npu *npu;
++	int i;
++
++	if (!READ_ONCE(ppe->eth->qdma[0].npu_rx16_owned))
++		return NULL;
++
++	rcu_read_lock();
++	npu = rcu_dereference(ppe->eth->npu);
++	if (!npu || !npu->binary_base || !npu->aux_mask ||
++	    npu->binary_size < AIROHA_NPU_AUDIT_SRAM_LOCK_OFFSET +
++			       sizeof(*lock)) {
++		rcu_read_unlock();
++		return NULL;
++	}
++
++	lock = npu->binary_base + AIROHA_NPU_AUDIT_SRAM_LOCK_OFFSET;
++	if (!readl(&lock->npu_active)) {
++		rcu_read_unlock();
++		return NULL;
++	}
++
++	writel(1, &lock->arm_want);
++	writel(1, &lock->turn);
++	mb();
++
++	for (i = 0; i < 500; i++) {
++		if (!readl(&lock->npu_want) || readl(&lock->turn) != 1 ||
++		    !readl(&lock->npu_active))
++			break;
++		udelay(1);
++	}
++
++	return lock;
++}
++
++static void airoha_ppe_sram_npu_unlock(struct airoha_npu_sram_lock __iomem *lock)
++{
++	if (!lock)
++		return;
++
++	wmb();
++	writel(0, &lock->arm_want);
++	rcu_read_unlock();
++}
++
++static bool airoha_ppe_audit_port_match(u16 port)
++{
++	switch (port) {
++	case 53:
++	case 80:
++	case 443:
++	case 8080:
++	case 8443:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool airoha_ppe_should_mark_dpi(struct airoha_ppe *ppe,
++				       const struct airoha_foe_entry *e)
++{
++	u32 mode = READ_ONCE(ppe->audit_dpi_mode);
++	u32 type;
++
++	if (mode == AIROHA_PPE_AUDIT_DPI_OFF)
++		return false;
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, e->ib1) !=
++	    AIROHA_FOE_STATE_BIND)
++		return false;
++
++	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->ib1);
++	if (mode == AIROHA_PPE_AUDIT_DPI_ALL)
++		return type != PPE_PKT_TYPE_BRIDGE;
++
++	if (type == PPE_PKT_TYPE_IPV4_HNAPT ||
++	    type == PPE_PKT_TYPE_IPV4_ROUTE ||
++	    type == PPE_PKT_TYPE_IPV4_DSLITE)
++		return airoha_ppe_audit_port_match(e->ipv4.orig_tuple.dest_port);
++	if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
++		return airoha_ppe_audit_port_match(e->ipv6.dest_port);
++
++	return false;
++}
++
+ static void airoha_intra_evict(struct airoha_ppe *ppe, u32 hash);
+ static void airoha_intra_nf_replace(struct airoha_ppe *ppe,
+ 				    struct airoha_foe_entry *entry);
+@@ -919,24 +1018,30 @@
+ 
+ 	if (hash < sram_num_entries) {
+ 		u32 *hwe = ppe->foe + hash * sizeof(struct airoha_foe_entry);
++		struct airoha_npu_sram_lock __iomem *nlock;
+ 		bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
+ 		struct airoha_eth *eth = ppe->eth;
+ 		u32 val;
+-		int i;
++		int i, err;
+ 
++		nlock = airoha_ppe_sram_npu_lock(ppe);
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_CTRL(ppe2),
+ 			     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
+ 			     PPE_SRAM_CTRL_REQ_MASK);
+-		if (read_poll_timeout_atomic(airoha_fe_rr, val,
+-					     val & PPE_SRAM_CTRL_ACK_MASK,
+-					     10, 100, false, eth,
+-					     REG_PPE_RAM_CTRL(ppe2)))
++		err = read_poll_timeout_atomic(airoha_fe_rr, val,
++					       val & PPE_SRAM_CTRL_ACK_MASK,
++					       10, 100, false, eth,
++					       REG_PPE_RAM_CTRL(ppe2));
++		if (!err) {
++			for (i = 0;
++			     i < sizeof(struct airoha_foe_entry) / sizeof(*hwe);
++			     i++)
++				hwe[i] = airoha_fe_rr(eth,
++						      REG_PPE_RAM_ENTRY(ppe2, i));
++		}
++		airoha_ppe_sram_npu_unlock(nlock);
++		if (err)
+ 			return NULL;
+-
+-		for (i = 0; i < sizeof(struct airoha_foe_entry) / sizeof(*hwe);
+-		     i++)
+-			hwe[i] = airoha_fe_rr(eth,
+-					      REG_PPE_RAM_ENTRY(ppe2, i));
+ 	}
+ 
+ 	return ppe->foe + hash * sizeof(struct airoha_foe_entry);
+@@ -975,10 +1080,12 @@
+ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+ {
+ 	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
++	struct airoha_npu_sram_lock __iomem *nlock;
+ 	bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
+ 	u32 *ptr = (u32 *)hwe, val;
+-	int i;
++	int i, err;
+ 
++	nlock = airoha_ppe_sram_npu_lock(ppe);
+ 	for (i = 0; i < sizeof(*hwe) / sizeof(*ptr); i++)
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
+ 
+@@ -987,10 +1094,12 @@
+ 		     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
+ 		     PPE_SRAM_CTRL_WR_MASK | PPE_SRAM_CTRL_REQ_MASK);
+ 
+-	return read_poll_timeout_atomic(airoha_fe_rr, val,
+-					val & PPE_SRAM_CTRL_ACK_MASK,
+-					10, 100, false, ppe->eth,
+-					REG_PPE_RAM_CTRL(ppe2));
++	err = read_poll_timeout_atomic(airoha_fe_rr, val,
++				       val & PPE_SRAM_CTRL_ACK_MASK,
++				       10, 100, false, ppe->eth,
++				       REG_PPE_RAM_CTRL(ppe2));
++	airoha_ppe_sram_npu_unlock(nlock);
++	return err;
+ }
+ 
+ static int airoha_ppe_foe_write_entry(struct airoha_ppe *ppe,
+@@ -1008,6 +1117,8 @@
+ 		return -ENODEV;
+ 
+ 	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
++	if (airoha_ppe_should_mark_dpi(ppe, e))
++		hwe->ipv4.data |= AIROHA_FOE_DPI;
+ 	wmb();
+ 
+ 	e->ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
+@@ -3244,6 +3355,91 @@
+ 	rhashtable_destroy(&eth->flow_table);
+ 
+ 	return err;
++}
++
++static void airoha_ppe_clear_all_dpi(struct airoha_ppe *ppe)
++{
++	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
++	u32 total = airoha_ppe_get_total_num_entries(ppe);
++	u32 base, hash;
++
++	for (base = 0; base < total; base += 256) {
++		u32 end = min(base + 256, total);
++
++		spin_lock_bh(&ppe_lock);
++		for (hash = base; hash < end; hash++) {
++			struct airoha_foe_entry *hwe;
++
++			hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++			if (!hwe)
++				continue;
++			if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) !=
++			    AIROHA_FOE_STATE_BIND)
++				continue;
++			if (!(hwe->ipv4.data & AIROHA_FOE_DPI))
++				continue;
++
++			hwe->ipv4.data &= ~AIROHA_FOE_DPI;
++			wmb();
++			if (hash < sram_num_entries)
++				airoha_ppe_foe_commit_sram_entry(ppe, hash);
++		}
++		spin_unlock_bh(&ppe_lock);
++		cond_resched();
++	}
++}
++
++int airoha_ppe_set_audit_dpi_mode(struct airoha_ppe *ppe, u32 mode)
++{
++	struct airoha_eth *eth = ppe->eth;
++	u32 prev;
++
++	if (mode > AIROHA_PPE_AUDIT_DPI_ALL)
++		return -EINVAL;
++	if (mode != AIROHA_PPE_AUDIT_DPI_OFF && !eth->qdma[0].npu_rx16_owned)
++		return -ENODEV;
++
++	spin_lock_bh(&ppe_lock);
++	prev = READ_ONCE(ppe->audit_dpi_mode);
++	if (mode != AIROHA_PPE_AUDIT_DPI_OFF) {
++		if (!ppe->audit_qsel_saved) {
++			ppe->audit_saved_cdm1_qsel6 =
++				airoha_fe_rr(eth, REG_CDM_CRSN_QSEL(1, CRSN_27 >> 2));
++			ppe->audit_saved_cdm2_qsel6 =
++				airoha_fe_rr(eth, REG_CDM_CRSN_QSEL(2, CRSN_27 >> 2));
++			ppe->audit_qsel_saved = true;
++		}
++		airoha_fe_set(eth, REG_FE_PCE_CFG, PCE_DPI_EN_MASK);
++		airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(1, CRSN_27 >> 2),
++			      CDM_CRSN_QSEL_REASON_MASK(CRSN_27),
++			      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_27),
++					 CDM_CRSN_QSEL_Q16));
++		airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(2, CRSN_27 >> 2),
++			      CDM_CRSN_QSEL_REASON_MASK(CRSN_27),
++			      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_27),
++					 CDM_CRSN_QSEL_Q16));
++		WRITE_ONCE(ppe->audit_sram_sync, true);
++		WRITE_ONCE(ppe->audit_dpi_mode, mode);
++		spin_unlock_bh(&ppe_lock);
++		return 0;
++	}
++
++	WRITE_ONCE(ppe->audit_dpi_mode, AIROHA_PPE_AUDIT_DPI_OFF);
++	spin_unlock_bh(&ppe_lock);
++
++	if (prev != AIROHA_PPE_AUDIT_DPI_OFF)
++		airoha_ppe_clear_all_dpi(ppe);
++
++	spin_lock_bh(&ppe_lock);
++	if (ppe->audit_qsel_saved) {
++		airoha_fe_wr(eth, REG_CDM_CRSN_QSEL(1, CRSN_27 >> 2),
++			     ppe->audit_saved_cdm1_qsel6);
++		airoha_fe_wr(eth, REG_CDM_CRSN_QSEL(2, CRSN_27 >> 2),
++			     ppe->audit_saved_cdm2_qsel6);
++		ppe->audit_qsel_saved = false;
++	}
++	spin_unlock_bh(&ppe_lock);
++	return 0;
+ }
+ 
+ void airoha_ppe_deinit(struct airoha_eth *eth)
+@@ -3257,6 +3453,15 @@
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	ppe->intra_stopping = true;
++	WRITE_ONCE(ppe->audit_dpi_mode, AIROHA_PPE_AUDIT_DPI_OFF);
++	WRITE_ONCE(ppe->audit_sram_sync, false);
++	if (ppe->audit_qsel_saved) {
++		airoha_fe_wr(eth, REG_CDM_CRSN_QSEL(1, CRSN_27 >> 2),
++			     ppe->audit_saved_cdm1_qsel6);
++		airoha_fe_wr(eth, REG_CDM_CRSN_QSEL(2, CRSN_27 >> 2),
++			     ppe->audit_saved_cdm2_qsel6);
++		ppe->audit_qsel_saved = false;
++	}
+ 	spin_unlock_bh(&ppe_lock);
+ 	cancel_delayed_work_sync(&ppe->intra_gc);
+ 	spin_lock_bh(&ppe_lock);
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -308,7 +308,48 @@
+ 	.release = single_release,
+ 	.write = airoha_ppe_debugfs_bind_rate_write,
+ };
++
++static int airoha_ppe_debugfs_audit_dpi_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++
++	seq_printf(m, "%u\n", READ_ONCE(ppe->audit_dpi_mode));
++	return 0;
++}
+ 
++static int airoha_ppe_debugfs_audit_dpi_open(struct inode *inode,
++					     struct file *file)
++{
++	return single_open(file, airoha_ppe_debugfs_audit_dpi_show,
++			   inode->i_private);
++}
++
++static ssize_t airoha_ppe_debugfs_audit_dpi_write(struct file *file,
++						  const char __user *user_buf,
++						  size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_ppe *ppe = m->private;
++	u32 mode;
++	int err;
++
++	err = kstrtou32_from_user(user_buf, count, 0, &mode);
++	if (err)
++		return err;
++
++	err = airoha_ppe_set_audit_dpi_mode(ppe, mode);
++	return err ? err : count;
++}
++
++static const struct file_operations airoha_ppe_debugfs_audit_dpi_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_ppe_debugfs_audit_dpi_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++	.write = airoha_ppe_debugfs_audit_dpi_write,
++};
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+@@ -316,6 +357,8 @@
+ 			    &airoha_ppe_debugfs_config_fops);
+ 	debugfs_create_file("bind_rate", 0644, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_bind_rate_fops);
++	debugfs_create_file("audit_dpi_mode", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_audit_dpi_fops);
+ 	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,

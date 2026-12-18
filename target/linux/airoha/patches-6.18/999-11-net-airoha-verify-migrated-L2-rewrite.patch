@@ -1,0 +1,78 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: verify AN7581 HNAPT L2 rewrite after migration
+
+Read back the SRAM binding after hash migration. For a matching bound
+key, retry a mismatched Ethernet rewrite once, preserving the live meter
+and queue fields. Invalidate persistent mismatches for relearning.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1425,6 +1425,42 @@
+ 	return 0;
+ }
+ 
++static void airoha_ppe_verify_migration(struct airoha_ppe *ppe,
++					struct airoha_flow_table_entry *flow)
++{
++	struct airoha_foe_entry *entry;
++	u32 hash = flow->hash;
++	int attempt;
++
++	lockdep_assert_held(&ppe_lock);
++	if (hash >= airoha_ppe_get_total_sram_num_entries(ppe))
++		return;
++	for (attempt = 0; attempt < 2; attempt++) {
++		entry = airoha_ppe_foe_get_entry_locked(ppe, hash);
++		if (!entry || FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) !=
++		    AIROHA_FOE_STATE_BIND || !airoha_ppe_foe_compare_entry(flow, entry))
++			return;
++		if (!memcmp(&entry->ipv4.l2, &flow->data.ipv4.l2,
++			    offsetof(struct airoha_foe_mac_info, meter)))
++			return;
++		dev_warn_ratelimited(ppe->eth->dev,
++				     "PPE slot %u L2 mismatch after migration, %s\n",
++				     hash, attempt ? "invalidating" : "retrying");
++		if (attempt) {
++			entry->ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++		} else {
++			entry->ipv4.l2.common = flow->data.ipv4.l2.common;
++			entry->ipv4.l2.src_mac_lo = flow->data.ipv4.l2.src_mac_lo;
++			entry->ipv4.l2.pppoe_id = flow->data.ipv4.l2.pppoe_id;
++		}
++		if (airoha_ppe_foe_commit_sram_entry(ppe, hash))
++			return;
++	}
++	ppe->slots[hash].owner = AIROHA_PPE_SLOT_OWNER_NONE;
++	ppe->slots[hash].generation++;
++	flow->hash = 0xffff;
++}
++
+ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 				       struct airoha_flow_table_entry *e)
+ {
+@@ -1676,7 +1712,7 @@
+ 
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
+-		bool sampled = false;
++		bool sampled = false, verify_l2 = false;
+ 
+ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+ 			if (fin_relearn)
+@@ -1700,6 +1736,7 @@
+ 			u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
+ 					     e->data.ib1);
+ 
++			verify_l2 = type == PPE_PKT_TYPE_IPV4_HNAPT;
+ 			if ((type == PPE_PKT_TYPE_IPV4_HNAPT ||
+ 			     type == PPE_PKT_TYPE_IPV6_ROUTE_5T) &&
+ 			    airoha_ppe_retire_binding(ppe, e, &sampled))
+@@ -1721,6 +1758,8 @@
+ 		e->slot_gen = ppe->slots[hash].generation;
+ 		if (!commit_done)
+ 			goto unlock;
++		if (verify_l2)
++			airoha_ppe_verify_migration(ppe, e);
+ 	}
+ 
+ 	if (commit_done)

@@ -1,0 +1,130 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: update and verify one SQM queue weight
+
+Reprogramming a whole channel for a short queue handoff also changes
+the shaper and rearms counters. Give SQM a single indirect WRR update
+under the flow offload mutex. Poll immediately, verify the result and
+attempt to restore the previous weight on failure.
+
+Report hardware weights separately for each active channel so readers
+can check the handoff without losing the existing counter history.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3629,6 +3629,58 @@ airoha_ethtool_set_link_ksettings(struct
+ 	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+ }
+ 
++static int airoha_qdma_get_tx_queue_weight_raw(struct airoha_qdma *qdma,
++					       int channel, int queue, u16 *weight)
++{
++	u32 status;
++	int err;
++
++	airoha_qdma_wr(qdma, REG_TXWRR_WEIGHT_CFG,
++		       FIELD_PREP(TWRR_CHAN_IDX_MASK, channel) |
++		       FIELD_PREP(TWRR_QUEUE_IDX_MASK, queue));
++	err = read_poll_timeout(airoha_qdma_rr, status, status & TWRR_RW_CMD_DONE,
++				10, 10 * USEC_PER_MSEC, false, qdma, REG_TXWRR_WEIGHT_CFG);
++	if (err)
++		return err;
++
++	*weight = FIELD_GET(TWRR_VALUE_MASK, status);
++	return 0;
++}
++
++static int airoha_qdma_write_tx_queue_weight_raw(struct airoha_qdma *qdma,
++						 int channel, int queue, u16 weight)
++{
++	u32 status;
++
++	airoha_qdma_wr(qdma, REG_TXWRR_WEIGHT_CFG,
++		       TWRR_RW_CMD_MASK |
++		       FIELD_PREP(TWRR_CHAN_IDX_MASK, channel) |
++		       FIELD_PREP(TWRR_QUEUE_IDX_MASK, queue) |
++		       FIELD_PREP(TWRR_VALUE_MASK, weight));
++	return read_poll_timeout(airoha_qdma_rr, status, status & TWRR_RW_CMD_DONE,
++				 10, 10 * USEC_PER_MSEC, false, qdma, REG_TXWRR_WEIGHT_CFG);
++}
++
++static int airoha_qdma_set_tx_queue_weight_raw(struct airoha_qdma *qdma,
++					       int channel, int queue, u16 weight)
++{
++	u16 old_weight, actual;
++	int err;
++
++	err = airoha_qdma_get_tx_queue_weight_raw(qdma, channel, queue, &old_weight);
++	if (err)
++		return err;
++
++	err = airoha_qdma_write_tx_queue_weight_raw(qdma, channel, queue, weight);
++	if (!err)
++		err = airoha_qdma_get_tx_queue_weight_raw(qdma, channel, queue, &actual);
++	if (!err && actual == weight)
++		return 0;
++
++	airoha_qdma_write_tx_queue_weight_raw(qdma, channel, queue, old_weight);
++	return err ? err : -EIO;
++}
++
+ static int airoha_qdma_set_chan_tx_sched_raw(struct airoha_qdma *qdma,
+ 					     int channel, enum tx_sched_mode mode,
+ 					     const u16 *weights, u8 n_weights)
+@@ -4411,6 +4463,26 @@ int airoha_npu_sqm_qos_write(struct airo
+ 			goto out;
+ 		}
+ 		airoha_npu_sqm_cntr_arm(ppe, &eth->qdma[bank], bank, ch);
++	} else if (!strcmp(cmd, "weight")) {
++		char args[4][12], extra;
++		u32 queue, weight;
++
++		if (sscanf(buf, "%*s %11s %11s %11s %11s %c", args[0], args[1],
++			   args[2], args[3], &extra) != 4 ||
++		    strlen(args[0]) > 10 || strlen(args[1]) > 10 || strlen(args[2]) > 10 ||
++		    kstrtouint(args[0], 10, &bank) || bank >= AIROHA_MAX_NUM_QDMA ||
++		    kstrtouint(args[1], 10, &ch) || ch >= 32 ||
++		    kstrtouint(args[2], 10, &queue) || queue >= AIROHA_NUM_QOS_QUEUES ||
++		    kstrtouint(args[3], 10, &weight) || weight > 255) {
++			err = -EINVAL;
++			goto out;
++		}
++		if (!eth->qdma[bank].regs) {
++			err = -ENODEV;
++			goto out;
++		}
++		err = airoha_qdma_set_tx_queue_weight_raw(&eth->qdma[bank], ch,
++							  queue, weight);
+ 	} else if (!strcmp(cmd, "chan")) {
+ 		struct airoha_qdma *qdma;
+ 
+@@ -4505,12 +4577,29 @@ void airoha_npu_sqm_qos_show(struct seq_
+ 			   bank, !!(cngst & TXQ_CNGST_WRED_EN), prob, cngst);
+ 
+ 		for (ch = 0; ch < 32; ch++) {
++			u16 weights[AIROHA_NUM_QOS_QUEUES];
++			int err;
++
+ 			if (!(ppe->sqm_chan_mask[bank] & BIT(ch)))
+ 				continue;
+ 			seq_printf(m, "chan qdma=%u ch=%u rate_kbps=%u bucket_kib=%u mode=%u\n",
+ 				   bank, ch, ppe->sqm_chan_rate[bank][ch],
+ 				   ppe->sqm_chan_bucket[bank][ch],
+ 				   ppe->sqm_chan_mode[bank][ch]);
++			for (q = 0; q < AIROHA_NUM_QOS_QUEUES; q++) {
++				err = airoha_qdma_get_tx_queue_weight_raw(qdma, ch, q,
++									  &weights[q]);
++				if (err)
++					break;
++			}
++			seq_printf(m, "weights qdma=%u ch=%u", bank, ch);
++			if (err) {
++				seq_printf(m, " err=%d\n", err);
++				continue;
++			}
++			for (q = 0; q < AIROHA_NUM_QOS_QUEUES; q++)
++				seq_printf(m, " %u", weights[q]);
++			seq_putc(m, '\n');
+ 		}
+ 
+ 		if (ppe->sqm_cntr_armed[bank]) {

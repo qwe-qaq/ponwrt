@@ -1,0 +1,98 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] tcp: bound local HG5585F CT 5 GHz receive bursts
+
+Four parallel uploads to the router can fill the 512-entry host adapter
+ring and lose unrelated packets. Use the normal TCP initial window and
+scale selection with a 96 KiB fallback clamp on direct IPv4 connections
+from WDMA queue 1. Preserve explicit socket and route limits. Resolve the
+station at SYN time only, leaving forwarding and other boards alone.
+
+--- a/include/net/tcp.h
++++ b/include/net/tcp.h
+@@ -1803,5 +1803,6 @@
+ extern void tcp_openreq_init_rwin(struct request_sock *req,
+ 				  const struct sock *sk_listener,
+-				  const struct dst_entry *dst);
++				  const struct dst_entry *dst,
++				  const struct sk_buff *syn);
+ 
+ void tcp_enter_memory_pressure(struct sock *sk);
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -7581,5 +7581,5 @@
+ 	tcp_rsk(req)->txhash = net_tx_rndhash();
+ 	tcp_rsk(req)->syn_tos = TCP_SKB_CB(skb)->ip_dsfield;
+-	tcp_openreq_init_rwin(req, sk, dst);
++	tcp_openreq_init_rwin(req, sk, dst, want_cookie ? NULL : skb);
+ 	sk_rx_queue_set(req_to_sk(req), skb);
+ 	if (!want_cookie) {
+--- a/net/ipv4/tcp_minisocks.c
++++ b/net/ipv4/tcp_minisocks.c
+@@ -26,4 +26,6 @@
+ #include <net/rstreason.h>
+ #include <net/psp.h>
++#include <linux/of.h>
++#include <linux/etherdevice.h>
+ 
+ static bool tcp_in_window(u32 seq, u32 end_seq, u32 s_win, u32 e_win)
+@@ -432,5 +434,43 @@
+ 
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED)
++static bool ct_wifi_rwin __read_mostly = true;
++module_param(ct_wifi_rwin, bool, 0644);
++MODULE_PARM_DESC(ct_wifi_rwin, "Limit HG5585F CT local 5 GHz TCP receive bursts");
++
++static bool ct_direct_wifi5(const struct dst_entry *dst, const struct sk_buff *syn)
++{
++	struct net_device_path_ctx ctx = {};
++	struct net_device_path_stack stack;
++	bool match = false;
++	int index;
++
++	if (!READ_ONCE(ct_wifi_rwin) || !syn || dst->ops->family != AF_INET ||
++	    dst_rtable(dst)->rt_uses_gateway || !skb_mac_header_was_set(syn) ||
++	    skb_mac_header_len(syn) < ETH_HLEN ||
++	    !of_machine_is_compatible("fiberhome,hg5585f-ct"))
++		return false;
++
++	rcu_read_lock();
++	ctx.dev = dst_dev_rcu(dst);
++	if (!ctx.dev || ctx.dev->ifindex != syn->skb_iif ||
++	    !netif_is_bridge_master(ctx.dev))
++		goto out;
++	ether_addr_copy(ctx.daddr, eth_hdr(syn)->h_source);
++	if (dev_fill_forward_path(&ctx, &stack))
++		goto out;
++	for (index = 0; index < stack.num_paths; index++) {
++		if (stack.path[index].type == DEV_PATH_MTK_WDMA) {
++			match = stack.path[index].mtk_wdma.queue == 1;
++			break;
++		}
++	}
++out:
++	rcu_read_unlock();
++	return match;
++}
++#endif
++
+ /* Warning : This function is called without sk_listener being locked.
+  * Be sure to read socket fields once, as their value could change under us.
+  */
+ void tcp_openreq_init_rwin(struct request_sock *req,
+@@ -437,3 +477,4 @@
+ 			   const struct sock *sk_listener,
+-			   const struct dst_entry *dst)
++			   const struct dst_entry *dst,
++			   const struct sk_buff *syn)
+ {
+@@ -451,4 +492,10 @@
+ 	req->rsk_window_clamp = window_clamp ? : dst_metric(dst, RTAX_WINDOW);
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED)
++	if (!req->rsk_window_clamp && !(sk_listener->sk_userlocks & SOCK_RCVBUF_LOCK) &&
++	    req->rsk_ops->family == AF_INET && ireq->wscale_ok &&
++	    ct_direct_wifi5(dst, syn))
++		req->rsk_window_clamp = 96U * 1024;
++#endif
+ 
+ 	/* limit the window selection if the user enforce a smaller rx buffer */
+ 	if (sk_listener->sk_userlocks & SOCK_RCVBUF_LOCK &&

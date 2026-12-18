@@ -1,0 +1,941 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] netfilter: add adaptive Wi-Fi TCP ACK window control to flowtable
+
+On Wi-Fi APs with hardware PPE/WED offload, unconstrained TCP
+senders build large wireless airtime queues that push concurrent latency-
+sensitive traffic (such as gaming UDP probes) to 150-290 ms p95.
+
+Keep data directions in PPE hardware offload while routing reverse TCP
+ACKs for Wi-Fi stations through the software flowtable to bound
+in-flight bytes per station dynamically:
+- Automatically detects routed Wi-Fi <-> WAN TCP flows (IPv4 and IPv6)
+  via net_device->ieee80211_ptr. MT7916 WDMA queue 1 uses a separate
+  download budget. Set wifi_ack_all_bands=0 to restrict control to band 0.
+  Wired LAN <-> WAN flows stay fully bidirectional in hardware,
+  preserving 100% IFC compatibility.
+- Tracks per-station and per-flow delivery rates using a 6 x 64 ms
+  windowed-max filter (immune to single-bucket ACK compression while
+  tightening within ~384 ms on real air-rate drops).
+- Captures per-connection WAN handshake RTT in nf_conntrack_proto_tcp
+  and provides a startup slow-start ramp plus steady-state BDP credit
+  so long-RTT (30-60 ms) flows sustain full throughput without starving.
+- Supports seamless direction reversal (upload <-> download) and
+  simultaneous same-socket full-duplex with serialized NF_FLOW_PENDING
+  hardware updates and incremental TCP checksum updates. When a socket
+  keeps reversing, temporarily pace both directions in software until
+  one direction has been free of bulk traffic for eight seconds.
+- Normalizes AC_BK DSCP markings on software-forwarded Wi-Fi ACKs to BE
+  to prevent WMM AC_BK starvation.
+
+---
+--- a/include/linux/netfilter/nf_conntrack_tcp.h
++++ b/include/linux/netfilter/nf_conntrack_tcp.h
+@@ -13,6 +13,7 @@ struct ip_ct_tcp_state {
+ 	u_int8_t	td_scale;	/* window scale factor */
+ 	u_int8_t	flags;		/* per direction options */
+ 	bool		ecn;
++	u_int8_t	wan_rtt_ms;	/* SYN->SYN-ACK RTT (ms), stored in seen[0] */
+ };
+ 
+ struct ip_ct_tcp {
+--- a/net/netfilter/nf_conntrack_proto_tcp.c
++++ b/net/netfilter/nf_conntrack_proto_tcp.c
+@@ -58,6 +58,58 @@
+ #define HOURS * 60 MINS
+ #define DAYS * 24 HOURS
+ 
++#define NF_CT_SYN_RTT_SLOTS 64U
++
++struct nf_ct_syn_rtt {
++	u32 id, sent, seq;
++	bool valid, retry;
++};
++
++static DEFINE_SPINLOCK(nf_ct_syn_rtt_lock);
++static struct nf_ct_syn_rtt nf_ct_syn_rtts[NF_CT_SYN_RTT_SLOTS];
++
++static void nf_ct_tcp_track_syn_rtt(struct nf_conn *ct, const struct tcphdr *th)
++{
++	u32 id = nf_ct_get_id(ct);
++	u32 now_us = (u32)(ktime_get_ns() / 1000);
++	unsigned int i, free_i = NF_CT_SYN_RTT_SLOTS;
++
++	spin_lock_bh(&nf_ct_syn_rtt_lock);
++	for (i = 0; i < NF_CT_SYN_RTT_SLOTS; i++) {
++		struct nf_ct_syn_rtt *s = &nf_ct_syn_rtts[i];
++
++		if (!s->valid || (u32)(now_us - s->sent) >= 3000000U)
++			free_i = i;
++		else if (s->id == id)
++			break;
++	}
++	if (i == NF_CT_SYN_RTT_SLOTS && !th->ack)
++		i = free_i;
++	if (i < NF_CT_SYN_RTT_SLOTS) {
++		struct nf_ct_syn_rtt *s = &nf_ct_syn_rtts[i];
++
++		if (!th->ack) {
++			u32 seq = ntohl(th->seq);
++
++			if (s->valid && s->id == id && s->seq == seq &&
++			    (u32)(now_us - s->sent) < 3000000U) {
++				s->retry = true;
++			} else {
++				*s = (struct nf_ct_syn_rtt){ .id = id, .sent = now_us, .seq = seq, .valid = true };
++				WRITE_ONCE(ct->proto.tcp.seen[0].wan_rtt_ms, 0);
++			}
++		} else if (s->valid && s->id == id && !s->retry &&
++			   ntohl(th->ack_seq) == s->seq + 1) {
++			u32 elapsed = now_us - s->sent;
++
++			if (elapsed <= 150000U)
++				WRITE_ONCE(ct->proto.tcp.seen[0].wan_rtt_ms, elapsed / 1000);
++			s->valid = false;
++		}
++	}
++	spin_unlock_bh(&nf_ct_syn_rtt_lock);
++}
++
+ static const unsigned int tcp_timeouts[TCP_CONNTRACK_TIMEOUT_MAX] = {
+ 	[TCP_CONNTRACK_SYN_SENT]	= 2 MINS,
+ 	[TCP_CONNTRACK_SYN_RECV]	= 60 SECS,
+@@ -1317,6 +1360,7 @@ int nf_conntrack_tcp_packet(struct nf_conn *ct,
+ 		bool ecn = th->ack ? th->ece || th->cwr || th->ae : th->ece && th->cwr;
+ 
+ 		WRITE_ONCE(ct->proto.tcp.seen[dir].ecn, ecn);
++		nf_ct_tcp_track_syn_rtt(ct, th);
+ 	}
+ 	ct->proto.tcp.state = new_state;
+ 	if (old_state != new_state
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -179,6 +179,9 @@ enum nf_flow_flags {
+ 	NF_FLOW_HW_DEAD,
+ 	NF_FLOW_HW_BIDIRECTIONAL,
+ 	NF_FLOW_HW_ESTABLISHED,
++	NF_FLOW_WIFI_REPLY_ONLY,
++	NF_FLOW_WIFI_SOFTWARE,
++	NF_FLOW_WIFI_ORIG_REMOVED,
+ };
+ 
+ enum flow_offload_type {
+@@ -186,13 +189,16 @@ enum flow_offload_type {
+ 	NF_FLOW_OFFLOAD_ROUTE,
+ };
+ 
++struct nf_wifi_flow;
++
+ struct flow_offload {
+ 	struct flow_offload_tuple_rhash		tuplehash[FLOW_OFFLOAD_DIR_MAX];
+ 	struct nf_conn				*ct;
+ 	unsigned long				flags;
+ 	u16					type;
+ 	u32					timeout;
+ 	u32					priority;
++	struct nf_wifi_flow			*wifi_ack;
+ 	struct rcu_head				rcu_head;
+ };
+ 
+@@ -316,6 +322,16 @@
+ int nf_flow_table_init(struct nf_flowtable *flow_table);
+ void nf_flow_table_free(struct nf_flowtable *flow_table);
+ 
++bool nf_flow_wifi_direction(struct nf_flowtable *table,
++			    struct flow_offload *flow,
++			    bool reply, bool software);
++bool nf_flow_wifi_enroll(struct nf_flowtable *flowtable,
++			 struct flow_offload *flow);
++void nf_flow_wifi_free(struct flow_offload *flow);
++void nf_flow_wifi_handle(struct nf_flowtable *flowtable,
++			 struct flow_offload *flow, struct sk_buff *skb,
++			 enum flow_offload_tuple_dir dir,
++			 unsigned int thoff, bool is_v6);
+ void flow_offload_teardown(struct flow_offload *flow);
+ 
+ int nf_flow_table_iterate(struct nf_flowtable *flow_table,
+--- a/net/netfilter/Makefile
++++ b/net/netfilter/Makefile
+@@ -142,7 +142,8 @@ obj-$(CONFIG_NFT_FLOW_OFFLOAD)	+= nft_flow_offload.o
+ obj-$(CONFIG_NF_FLOW_TABLE)	+= nf_flow_table.o
+ nf_flow_table-objs		:= nf_flow_table_core.o nf_flow_table_ip.o \
+ 				   nf_flow_table_path.o \
+-				   nf_flow_table_offload.o nf_flow_table_xdp.o
++				   nf_flow_table_offload.o nf_flow_table_xdp.o \
++				   nf_flow_table_wifi.o
+ nf_flow_table-$(CONFIG_NF_FLOW_TABLE_PROCFS) += nf_flow_table_procfs.o
+ ifeq ($(CONFIG_NF_FLOW_TABLE),m)
+ nf_flow_table-$(CONFIG_DEBUG_INFO_BTF_MODULES) += nf_flow_table_bpf.o
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -257,6 +257,7 @@ static void flow_offload_free_rcu(struct rcu_head *rcu_head)
+ {
+ 	struct flow_offload *flow = container_of(rcu_head, struct flow_offload, rcu_head);
+ 
++	nf_flow_wifi_free(flow);
+ 	nf_ct_put(flow->ct);
+ 	kfree(flow);
+ }
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -998,8 +998,9 @@ static int flow_offload_rule_add(struct flow_offload_work *offload,
+ {
+ 	int ok_count = 0;
+ 
+-	ok_count += flow_offload_tuple_add(offload, flow_rule[0],
+-					   FLOW_OFFLOAD_DIR_ORIGINAL);
++	if (!test_bit(NF_FLOW_WIFI_REPLY_ONLY, &offload->flow->flags))
++		ok_count += flow_offload_tuple_add(offload, flow_rule[0],
++						   FLOW_OFFLOAD_DIR_ORIGINAL);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+ 		ok_count += flow_offload_tuple_add(offload, flow_rule[1],
+ 						   FLOW_OFFLOAD_DIR_REPLY);
+@@ -1014,6 +1015,24 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ 	struct nf_flow_rule *flow_rule[FLOW_OFFLOAD_DIR_MAX];
+ 	int err;
+ 
++	if (test_bit(NF_FLOW_WIFI_SOFTWARE, &offload->flow->flags)) {
++		if (!test_and_set_bit(NF_FLOW_WIFI_ORIG_REMOVED, &offload->flow->flags))
++			flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
++		if (test_and_clear_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
++			flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
++		clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
++		return;
++	}
++
++	/* Withdraw once even if allocating replacement rules fails this time. */
++	if (test_bit(NF_FLOW_WIFI_REPLY_ONLY, &offload->flow->flags)) {
++		if (!test_and_set_bit(NF_FLOW_WIFI_ORIG_REMOVED, &offload->flow->flags))
++			flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
++	} else if (test_and_clear_bit(NF_FLOW_WIFI_ORIG_REMOVED, &offload->flow->flags)) {
++		if (test_and_clear_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
++			flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
++	}
++
+ 	err = nf_flow_offload_alloc(offload, flow_rule);
+ 	if (err < 0)
+ 		return;
+@@ -1031,7 +1050,8 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ static void flow_offload_work_del(struct flow_offload_work *offload)
+ {
+ 	clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
+-	flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
++	if (!test_bit(NF_FLOW_WIFI_ORIG_REMOVED, &offload->flow->flags))
++		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+ 		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
+ 	set_bit(NF_FLOW_HW_DEAD, &offload->flow->flags);
+@@ -1052,7 +1072,8 @@ static void flow_offload_work_stats(struct flow_offload_work *offload)
+ 	struct flow_stats stats[FLOW_OFFLOAD_DIR_MAX] = {};
+ 	u64 lastused;
+ 
+-	flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0]);
++	if (!test_bit(NF_FLOW_WIFI_ORIG_REMOVED, &offload->flow->flags))
++		flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0]);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+ 		flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_REPLY,
+ 					 &stats[1]);
+@@ -1141,6 +1162,35 @@ nf_flow_offload_work_alloc(struct nf_flowtable *flowtable,
+ 	return offload;
+ }
+ 
++bool nf_flow_wifi_direction(struct nf_flowtable *table,
++			    struct flow_offload *flow,
++			    bool reply, bool software)
++{
++	struct flow_offload_work *work;
++
++	work = nf_flow_offload_work_alloc(table, flow, FLOW_CLS_REPLACE);
++	if (!work)
++		return false;
++	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
++	    test_bit(NF_FLOW_CLOSING, &flow->flags)) {
++		kfree(work);
++		clear_bit(NF_FLOW_PENDING, &flow->flags);
++		return false;
++	}
++	if (software)
++		set_bit(NF_FLOW_WIFI_SOFTWARE, &flow->flags);
++	else
++		clear_bit(NF_FLOW_WIFI_SOFTWARE, &flow->flags);
++	if (reply && !software) {
++		set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
++		set_bit(NF_FLOW_WIFI_REPLY_ONLY, &flow->flags);
++	} else {
++		clear_bit(NF_FLOW_WIFI_REPLY_ONLY, &flow->flags);
++	}
++	flow_offload_queue_work(work);
++	return true;
++}
+ 
+ void nf_flow_offload_add(struct nf_flowtable *flowtable,
+ 			 struct flow_offload *flow)
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -432,6 +432,9 @@ nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 		 READ_ONCE(dev_net(skb->dev)->ipv4.sysctl_ip_fwd_update_priority))
+ 		skb->priority = rt_tos2priority(iph->tos);
+ 
++	if (unlikely(flow->wifi_ack))
++		nf_flow_wifi_handle(flow_table, flow, skb, dir, thoff, false);
++
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+ 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
+ 
+@@ -738,6 +741,10 @@ nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+ 	if (flow->priority)
+ 		skb->priority = flow->priority;
+ 
++	if (unlikely(flow->wifi_ack))
++		nf_flow_wifi_handle(flow_table, flow, skb, dir,
++				    sizeof(*ip6h), true);
++
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+ 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
+ 
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -171,7 +171,8 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 
+ 	flow->priority = nft_flow_offload_priority(pkt);
+ 
+-	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
++	if (!routing || !tcph || !nf_flow_wifi_enroll(flowtable, flow))
++		__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+ 	ret = flow_offload_add(flowtable, flow);
+ 	if (ret < 0)
+ 		goto err_flow_add;
+--- /dev/null
++++ b/net/netfilter/nf_flow_table_wifi.c
+@@ -0,0 +1,631 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Adaptive Wi-Fi TCP ACK window control for netfilter flowtables. */
++#include <linux/etherdevice.h>
++#include <linux/inetdevice.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/soc/airoha/airoha_offload.h>
++#include <linux/tcp.h>
++#include <net/checksum.h>
++#include <net/dsfield.h>
++#include <net/inet_dscp.h>
++#include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_flow_table.h>
++
++#define WF_STA_MAX	64U
++#define WF_BW_WIN	6U
++#define WF_BULK		32768U
++#define WF_IDLE		150U
++#define WF_DRAIN	300U
++#define WF_REPEAT	8000U
++/* Two downloads need room for four 1460-byte segments each, rounded
++ * up to a 256-byte window scale quantum per flow.
++ */
++#define WF_MIXED_MIN	(2U * 5888U)
++#define WF_WAN_CAP	(1024U * 1024U)
++#define WF_MODE_ORIG	0U
++#define WF_MODE_REPLY	1U
++#define WF_MODE_DUPLEX	2U
++
++static unsigned int wifi_ack_en = 1;
++static unsigned int wifi_ack_up_kib = 96;
++static unsigned int wifi_ack_down_kib = 48;
++static unsigned int wifi_ack_down_init_kib = 8;
++static unsigned int wifi_ack_up_init_kib = 48;
++static unsigned int wifi_ack_all_bands = 1;
++static unsigned int wifi_ack_5g_down_kib = 144;
++static unsigned int wifi_ack_5g_idle_kib = 240;
++static unsigned int wifi_ack_flows, wifi_ack_stations;
++static unsigned int wifi_ack_up_updates, wifi_ack_down_updates;
++static unsigned int wifi_ack_switches, wifi_ack_duplex, wifi_ack_busy;
++static unsigned int wifi_ack_last_rtt, wifi_ack_last_up_air, wifi_ack_last_down_air;
++
++module_param(wifi_ack_en, uint, 0644);
++module_param(wifi_ack_up_kib, uint, 0644);
++module_param(wifi_ack_down_kib, uint, 0644);
++module_param(wifi_ack_down_init_kib, uint, 0644);
++module_param(wifi_ack_up_init_kib, uint, 0644);
++module_param(wifi_ack_all_bands, uint, 0644);
++module_param(wifi_ack_5g_down_kib, uint, 0644);
++module_param(wifi_ack_5g_idle_kib, uint, 0644);
++module_param(wifi_ack_flows, uint, 0444);
++module_param(wifi_ack_stations, uint, 0444);
++module_param(wifi_ack_up_updates, uint, 0444);
++module_param(wifi_ack_down_updates, uint, 0444);
++module_param(wifi_ack_switches, uint, 0444);
++module_param(wifi_ack_duplex, uint, 0444);
++module_param(wifi_ack_busy, uint, 0444);
++module_param(wifi_ack_last_rtt, uint, 0444);
++module_param(wifi_ack_last_up_air, uint, 0444);
++module_param(wifi_ack_last_down_air, uint, 0444);
++
++struct nf_wifi_rate {
++	u32 start, last, bytes, estimate;
++	u32 hist[WF_BW_WIN];
++	u8 idx, count;
++	bool valid;
++};
++
++struct nf_wifi_leg {
++	struct nf_wifi_rate rate;
++	u32 ack, edge, end, bytes, start, last, bulk;
++	u8 shift;
++	bool started, credited, have_end, sustained;
++};
++
++struct nf_wifi_sta {
++	u8 mac[ETH_ALEN];
++	bool used;
++	bool band5;
++	bool download_ready;
++	u32 download_check;
++	u32 refcnt;
++	struct list_head flows;
++	struct nf_wifi_rate rate[2]; /* 0: Wi-Fi upload, 1: Wi-Fi download */
++};
++
++struct nf_wifi_flow {
++	struct list_head list;
++	struct nf_wifi_sta *sta;
++	struct nf_wifi_leg leg[2]; /* indexed by flow dir (0: ORIG, 1: REPLY) */
++	u32 rtt, changed, busy_at, last_turn;
++	u8 turns;
++	u8 wifi_dir; /* flow dir that is Wi-Fi -> WAN upload (0 or 1) */
++	u8 mode;     /* WF_MODE_ORIG / WF_MODE_REPLY / WF_MODE_DUPLEX */
++	u8 hardware; /* last single-dir HW mode (0 or 1) */
++};
++
++static DEFINE_SPINLOCK(nf_wifi_ack_lock);
++static struct nf_wifi_sta nf_wifi_stas[WF_STA_MAX];
++
++static void wf_sample(struct nf_wifi_rate *rate, u32 now, u32 delta)
++{
++	u32 elapsed, measured, peak = 0;
++	unsigned int i;
++
++	if (!rate->valid || now - rate->last >= WF_DRAIN) {
++		*rate = (struct nf_wifi_rate){ .start = now, .last = now, .valid = true };
++		return;
++	}
++	if (now - rate->last >= WF_IDLE) {
++		rate->start = now;
++		rate->last = now;
++		rate->bytes = 0;
++		return;
++	}
++	rate->last = now;
++	rate->bytes += min(delta, 4194304U);
++	elapsed = now - rate->start;
++	if (elapsed < 64)
++		return;
++	measured = min(rate->bytes / elapsed, 37500U);
++	rate->hist[rate->idx] = measured;
++	rate->idx = (rate->idx + 1) % WF_BW_WIN;
++	if (rate->count < WF_BW_WIN)
++		rate->count++;
++	for (i = 0; i < rate->count; i++)
++		peak = max(peak, rate->hist[i]);
++	rate->estimate = peak;
++	rate->bytes = 0;
++	rate->start = now;
++}
++
++static u32 wf_air(const struct nf_wifi_sta *sta, unsigned int is_down, u32 now, u32 limit)
++{
++	const struct nf_wifi_rate *self = &sta->rate[is_down];
++	const struct nf_wifi_rate *other = &sta->rate[!is_down];
++	u32 own = self->estimate;
++	u32 budget;
++
++	if (other->valid && now - other->last < WF_IDLE) {
++		if (is_down) {
++			if (!sta->band5 && now - self->last >= WF_DRAIN)
++				own = 0;
++			if (!own) {
++				/* Cold-start mixed downlink at 16 KiB until the first
++				 * 64 ms downlink delivery sample arrives.
++				 */
++				budget = 16384U;
++			} else if (own < 2000U || (!sta->band5 && self->count < WF_BW_WIN)) {
++				/* A single upload-only peak can outlive the reversal by
++				 * six samples. Use the latest upload bucket during ramp.
++				 */
++				u32 idx = (other->idx + WF_BW_WIN - 1) % WF_BW_WIN;
++				u32 other_used = other->hist[idx];
++
++				if (own < 1200U || (!sta->band5 && self->count < 2))
++					other_used = min(other_used, 3500U);
++				budget = max(WF_MIXED_MIN, (own + other_used) * 5 / 2);
++			} else {
++				u32 total = own + other->estimate;
++
++				if (total >= 6000U)
++					budget = max(WF_MIXED_MIN, total * 11 / 4);
++				else
++					budget = max(WF_MIXED_MIN, total * 5 / 2);
++			}
++		} else {
++			u32 cold = other->estimate >= 2000U ? 8000U : 3000U;
++			u32 total = (own ? own : cold) + other->estimate;
++
++			if (total >= 6000U && (!other->estimate || other->estimate >= 2000U))
++				budget = max(24576U, total * 11 / 2);
++			else
++				budget = max(12288U, total * 5);
++		}
++	} else {
++		u32 rate = own ? own : 10000U;
++
++		budget = max(12288U, rate * 15 / 2);
++	}
++	if (is_down && sta->band5)
++		return min(budget, limit * 1024);
++	return min(min(budget, 112U * 1024), limit * 1024);
++}
++
++static u32 wf_credit(const struct nf_wifi_flow *wf, unsigned int target,
++		     u32 air, u32 active, u32 now)
++{
++	const struct nf_wifi_rate *down = &wf->sta->rate[1];
++	u32 rate = wf->leg[target].rate.estimate;
++	u32 share;
++
++	/* Probe for upload capacity once the mixed queue has drained.
++	 * Four uploaders can otherwise get stuck at two segments each.
++	 */
++	if (target == wf->wifi_dir && wf->mode == WF_MODE_DUPLEX &&
++	    wf->turns >= 2 && down->valid && now - down->last >= WF_IDLE &&
++	    now - down->last < WF_IDLE + WF_DRAIN)
++		air = max(air, 32768U);
++	share = max(air / active, 3072U);
++
++	if (wf->rtt && now - wf->changed < min(1000U, wf->rtt * 12U))
++		rate = max(rate * 2, 10000U / active);
++	return share + min(rate * wf->rtt, WF_WAN_CAP / active);
++}
++
++static u32 wf_window(struct nf_wifi_leg *leg, u32 ack, u32 bytes, u32 window, bool is_down)
++{
++	u32 quantum = 1U << leg->shift;
++	u32 target = max(1U, bytes >> leg->shift);
++
++	if (!leg->credited) {
++		u32 cap = is_down ? READ_ONCE(wifi_ack_down_init_kib) * 1024U
++				  : READ_ONCE(wifi_ack_up_init_kib) * 1024U;
++		u32 init_bytes;
++
++		/* A returning upload already has a station rate. Avoid giving
++		 * each resumed socket a fresh 48 KiB startup allowance.
++		 */
++		if (!is_down && leg->sustained)
++			cap = 0;
++		init_bytes = min(window * quantum, max(bytes, cap));
++
++		target = max(target, (init_bytes + quantum - 1) >> leg->shift);
++	} else if ((s32)(leg->edge - ack) > 0) {
++		target = max(target, (leg->edge - ack + quantum - 1) >> leg->shift);
++	}
++	window = min(window, target);
++	if (ack == leg->ack) {
++		leg->edge = ack + window * quantum;
++		leg->credited = true;
++	}
++	return window;
++}
++
++static void wf_progress(struct nf_wifi_leg *leg, u32 now, u32 end, u32 bytes)
++{
++	if (!bytes)
++		return;
++	if (leg->have_end) {
++		if ((s32)(end - leg->end) <= 0)
++			return;
++		bytes = min(bytes, end - leg->end);
++	}
++	leg->have_end = true;
++	leg->last = now;
++	leg->end = end;
++	if (!leg->bytes || now - leg->start >= WF_IDLE) {
++		leg->start = now;
++		leg->bytes = 0;
++	}
++	leg->bytes = min(WF_BULK, leg->bytes + bytes);
++	if (leg->bytes == WF_BULK) {
++		leg->bulk = now;
++		leg->sustained = true;
++	}
++}
++
++static void wf_advance(struct nf_wifi_flow *wf, unsigned int target,
++		       unsigned int is_down, u32 now, u32 ack)
++{
++	struct nf_wifi_leg *leg = &wf->leg[target];
++	u32 delta = ack - leg->ack;
++
++	if (leg->started && (s32)delta <= 0) {
++		if (now - leg->rate.last >= WF_DRAIN)
++			leg->rate.estimate = 0;
++		return;
++	}
++	if (!leg->started)
++		delta = 0;
++	leg->started = true;
++	leg->ack = ack;
++	wf_progress(leg, now, ack, delta);
++	wf_sample(&leg->rate, now, delta);
++	wf_sample(&wf->sta->rate[is_down], now, delta);
++}
++
++static bool wf_recent(const struct nf_wifi_leg *leg, u32 now)
++{
++	return leg->sustained && now - leg->bulk < WF_IDLE;
++}
++
++static unsigned int wf_next_mode(const struct nf_wifi_flow *wf, u32 now)
++{
++	unsigned int mode = wf->mode;
++	bool d0 = wf_recent(&wf->leg[0], now);
++	bool d1 = wf_recent(&wf->leg[1], now);
++	unsigned int next = d1 ? WF_MODE_REPLY : WF_MODE_ORIG;
++	const struct nf_wifi_leg *idle = &wf->leg[!next];
++
++	if (d0 && d1)
++		return WF_MODE_DUPLEX;
++	if (d1 && mode == WF_MODE_ORIG && !wf->turns && !wf->wifi_dir &&
++	    !wf->leg[0].sustained && wf->sta->band5 && now - wf->changed >= 48U)
++		return WF_MODE_REPLY;
++	if (d0 == d1 || mode == next || now - wf->changed < WF_DRAIN)
++		return mode;
++	if (mode == WF_MODE_DUPLEX && now - idle->last < WF_DRAIN)
++		return mode;
++	/* A hardware data path advertises the receiver's full window on
++	 * piggyback ACKs. Keep both windows controlled while a connection
++	 * repeatedly reverses. Small writes do not extend the bulk timer.
++	 */
++	if (wf->turns >= 2 && idle->sustained && now - idle->bulk < WF_REPEAT &&
++	    (mode == WF_MODE_DUPLEX || now - wf->last_turn < WF_REPEAT))
++		return WF_MODE_DUPLEX;
++	return next;
++}
++
++static void wf_turn(struct nf_wifi_flow *wf, unsigned int mode, u32 now)
++{
++	if (wf->turns && now - wf->last_turn >= WF_REPEAT)
++		wf->turns = 0;
++	if (mode != WF_MODE_DUPLEX && mode != wf->hardware) {
++		if (wf->turns < 2)
++			wf->turns++;
++		wf->last_turn = now;
++	}
++	wf->mode = mode;
++	wf->changed = now;
++	if (mode != WF_MODE_DUPLEX) {
++		struct nf_wifi_leg *idle = &wf->leg[!mode];
++
++		wf->hardware = mode;
++		idle->credited = false;
++		idle->started = false;
++		idle->rate = (struct nf_wifi_rate){};
++		idle->bytes = 0;
++		idle->have_end = false;
++	}
++}
++
++static unsigned int wf_active_count(const struct nf_wifi_flow *self,
++				    unsigned int is_down, u32 now)
++{
++	struct nf_wifi_flow *other;
++	unsigned int count = 1;
++
++	list_for_each_entry(other, &self->sta->flows, list) {
++		unsigned int odir;
++		const struct nf_wifi_rate *rate;
++
++		if (other == self)
++			continue;
++		odir = is_down ? !other->wifi_dir : other->wifi_dir;
++		rate = &other->leg[odir].rate;
++		if (other->mode != !odir && rate->valid && now - rate->last < WF_IDLE)
++			count++;
++	}
++	return count;
++}
++
++static int wf_wifi_band(struct net *net, u32 ifidx, const u8 *mac)
++{
++	struct net_device_path_stack stack;
++	struct net_device_path_ctx ctx = {};
++	struct net_device *dev;
++	int i;
++
++	if (!ifidx)
++		return -1;
++	dev = dev_get_by_index_rcu(net, ifidx);
++	if (!dev || !dev->ieee80211_ptr)
++		return -1;
++	if (mac && !is_zero_ether_addr(mac)) {
++		ctx.dev = dev;
++		ether_addr_copy(ctx.daddr, mac);
++		if (!dev_fill_forward_path(&ctx, &stack)) {
++			for (i = 0; i < stack.num_paths; i++) {
++				if (stack.path[i].type == DEV_PATH_MTK_WDMA)
++					return stack.path[i].mtk_wdma.queue;
++			}
++		}
++	}
++	return !strncmp(dev->name, "phy0", 4) ? 0 : !strncmp(dev->name, "phy1", 4) ? 1 : 2;
++}
++
++static struct nf_wifi_sta *wf_sta_get_locked(const u8 *mac, bool band5)
++{
++	struct nf_wifi_sta *free_slot = NULL;
++	unsigned int i;
++
++	for (i = 0; i < WF_STA_MAX; i++) {
++		if (nf_wifi_stas[i].used && nf_wifi_stas[i].band5 == band5 &&
++		    ether_addr_equal(nf_wifi_stas[i].mac, mac)) {
++			nf_wifi_stas[i].refcnt++;
++			return &nf_wifi_stas[i];
++		}
++		if (!nf_wifi_stas[i].used && !free_slot)
++			free_slot = &nf_wifi_stas[i];
++	}
++	if (!free_slot)
++		return NULL;
++	memset(free_slot, 0, sizeof(*free_slot));
++	ether_addr_copy(free_slot->mac, mac);
++	INIT_LIST_HEAD(&free_slot->flows);
++	free_slot->used = true;
++	free_slot->band5 = band5;
++	free_slot->refcnt = 1;
++	wifi_ack_stations++;
++	return free_slot;
++}
++
++bool nf_flow_wifi_enroll(struct nf_flowtable *flowtable, struct flow_offload *flow)
++{
++	struct nf_conn *ct = flow->ct;
++	struct net *net = nf_ct_net(ct);
++	const struct flow_offload_tuple *t0 = &flow->tuplehash[0].tuple;
++	const struct flow_offload_tuple *t1 = &flow->tuplehash[1].tuple;
++	const u8 *mac0 = t1->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT ? t1->out.h_dest : NULL;
++	const u8 *mac1 = t0->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT ? t0->out.h_dest : NULL;
++	int orig_band, reply_band, band;
++	bool orig_wifi;
++	u8 shift0, shift1;
++	struct nf_wifi_flow *wf;
++	struct nf_wifi_sta *sta;
++	u8 fallback_mac[ETH_ALEN] = {};
++	const u8 *sta_mac;
++
++	if (!READ_ONCE(wifi_ack_en) || !nf_flowtable_hw_offload(flowtable) ||
++	    t0->l4proto != IPPROTO_TCP ||
++	    (t0->l3proto != AF_INET && t0->l3proto != AF_INET6))
++		return false;
++
++	shift0 = READ_ONCE(ct->proto.tcp.seen[IP_CT_DIR_REPLY].td_scale);
++	shift1 = READ_ONCE(ct->proto.tcp.seen[IP_CT_DIR_ORIGINAL].td_scale);
++	if (shift0 > 14 || shift1 > 14)
++		return false;
++
++	rcu_read_lock();
++	orig_band = wf_wifi_band(net, t0->iifidx, mac0);
++	reply_band = wf_wifi_band(net, t1->iifidx, mac1);
++	rcu_read_unlock();
++
++	orig_wifi = orig_band >= 0;
++	if (orig_wifi == (reply_band >= 0))
++		return false;
++	band = orig_wifi ? orig_band : reply_band;
++	if (band && !READ_ONCE(wifi_ack_all_bands))
++		return false;
++
++	sta_mac = orig_wifi ? mac0 : mac1;
++	if (!sta_mac || is_zero_ether_addr(sta_mac)) {
++		fallback_mac[0] = 0x02;
++		if (t0->l3proto == AF_INET)
++			memcpy(fallback_mac + 2,
++			       orig_wifi ? &t0->src_v4 : &t1->src_v4, 4);
++		else
++			memcpy(fallback_mac + 2,
++			       orig_wifi ? &t0->src_v6.s6_addr32[3] : &t1->src_v6.s6_addr32[3], 4);
++		sta_mac = fallback_mac;
++	}
++
++	wf = kzalloc(sizeof(*wf), GFP_ATOMIC);
++	if (!wf)
++		return false;
++
++	spin_lock_bh(&nf_wifi_ack_lock);
++	sta = wf_sta_get_locked(sta_mac, band == 1);
++	if (!sta) {
++		spin_unlock_bh(&nf_wifi_ack_lock);
++		kfree(wf);
++		return false;
++	}
++	wf->sta = sta;
++	wf->wifi_dir = orig_wifi ? 0 : 1;
++	wf->rtt = READ_ONCE(ct->proto.tcp.seen[0].wan_rtt_ms);
++	wf->changed = (u32)(ktime_get_ns() / 1000000);
++	wf->busy_at = wf->changed - 2;
++	wf->leg[0].shift = shift0;
++	wf->leg[1].shift = shift1;
++	wf->mode = WF_MODE_ORIG;
++	wf->hardware = WF_MODE_ORIG;
++	list_add(&wf->list, &sta->flows);
++	wifi_ack_flows++;
++	if (wf->rtt)
++		wifi_ack_last_rtt = wf->rtt;
++	flow->wifi_ack = wf;
++	spin_unlock_bh(&nf_wifi_ack_lock);
++	return true;
++}
++EXPORT_SYMBOL_GPL(nf_flow_wifi_enroll);
++
++void nf_flow_wifi_free(struct flow_offload *flow)
++{
++	struct nf_wifi_flow *wf = flow->wifi_ack;
++	struct nf_wifi_sta *sta;
++
++	if (!wf)
++		return;
++	spin_lock_bh(&nf_wifi_ack_lock);
++	sta = wf->sta;
++	list_del(&wf->list);
++	if (wifi_ack_flows)
++		wifi_ack_flows--;
++	if (sta && sta->refcnt) {
++		sta->refcnt--;
++		if (!sta->refcnt) {
++			sta->used = false;
++			if (wifi_ack_stations)
++				wifi_ack_stations--;
++		}
++	}
++	flow->wifi_ack = NULL;
++	spin_unlock_bh(&nf_wifi_ack_lock);
++	kfree(wf);
++}
++
++static bool wf_dscp_is_bk(u8 ds)
++{
++	u8 dscp = ds & INET_DSCP_MASK;
++
++	return (dscp >> 5) == 1 || (dscp >> 5) == 2 || dscp == 0x04;
++}
++
++void nf_flow_wifi_handle(struct nf_flowtable *flowtable,
++			 struct flow_offload *flow, struct sk_buff *skb,
++			 enum flow_offload_tuple_dir dir,
++			 unsigned int thoff, bool is_v6)
++{
++	struct nf_wifi_flow *wf = flow->wifi_ack;
++	struct tcphdr *tcph;
++	unsigned int target = !dir, is_down, hdrlen, payload, active, air, bytes, limit;
++	unsigned int next;
++	u32 now, ack;
++	__be16 replacement;
++
++	if (!wf || !READ_ONCE(wifi_ack_en))
++		return;
++	if (skb->len < thoff + sizeof(*tcph))
++		return;
++	tcph = (struct tcphdr *)(skb_network_header(skb) + thoff);
++	if (tcph->doff < 5 || !tcph->ack || tcph->syn || tcph->fin || tcph->rst || tcph->urg)
++		return;
++
++	hdrlen = tcph->doff * 4;
++	if (!is_v6) {
++		struct iphdr *iph = ip_hdr(skb);
++		unsigned int tot = ntohs(iph->tot_len);
++
++		if (tot < thoff + hdrlen)
++			return;
++		payload = tot - thoff - hdrlen;
++		/* Prevent AC_BK starvation for software-forwarded Wi-Fi ACKs. */
++		if (dir != wf->wifi_dir && wf_dscp_is_bk(ipv4_get_dsfield(iph))) {
++			ipv4_change_dsfield(iph, INET_ECN_MASK, 0);
++			skb->priority = 0;
++		}
++	} else {
++		struct ipv6hdr *ip6h = ipv6_hdr(skb);
++		unsigned int plen = ntohs(ip6h->payload_len);
++
++		if (plen < hdrlen)
++			return;
++		payload = plen - hdrlen;
++		if (dir != wf->wifi_dir && wf_dscp_is_bk(ipv6_get_dsfield(ip6h))) {
++			ipv6_change_dsfield(ip6h, INET_ECN_MASK, 0);
++			skb->priority = 0;
++		}
++	}
++
++	is_down = (target != wf->wifi_dir) ? 1 : 0;
++	limit = is_down ? READ_ONCE(wifi_ack_down_kib) : READ_ONCE(wifi_ack_up_kib);
++	if (is_down && wf->sta->band5)
++		limit = READ_ONCE(wifi_ack_5g_down_kib);
++	limit = is_down ? clamp(limit, 16U, 256U) : clamp(limit, 64U, 512U);
++	now = (u32)(ktime_get_ns() / 1000000);
++	ack = ntohl(tcph->ack_seq);
++
++	spin_lock_bh(&nf_wifi_ack_lock);
++	if (wf->mode == dir)
++		goto out;
++	wf_advance(wf, target, is_down, now, ack);
++	wf_progress(&wf->leg[dir], now, ntohl(tcph->seq) + payload, payload);
++	next = wf_next_mode(wf, now);
++	if (next != wf->mode && now - wf->busy_at >= 2) {
++		if (nf_flow_wifi_direction(flowtable, flow,
++					   next == WF_MODE_REPLY,
++					   next == WF_MODE_DUPLEX)) {
++			if (next == WF_MODE_DUPLEX)
++				wifi_ack_duplex++;
++			else if (next != wf->hardware)
++				wifi_ack_switches++;
++			wf_turn(wf, next, now);
++		} else {
++			wf->busy_at = now;
++			wifi_ack_busy++;
++		}
++	}
++	if (wf->mode == dir)
++		goto out;
++	active = wf_active_count(wf, is_down, now);
++#if IS_REACHABLE(CONFIG_NET_AIROHA)
++	if (is_down && wf->sta->band5 && wf->mode != WF_MODE_DUPLEX) {
++		struct nf_wifi_sta *sta = wf->sta;
++		u32 idle_limit = READ_ONCE(wifi_ack_5g_idle_kib);
++
++		if (now - sta->download_check >= 4U) {
++			sta->download_ready = airoha_ppe_wifi_download_ready();
++			sta->download_check = now;
++		}
++		if (sta->download_ready && idle_limit &&
++		    (!sta->rate[0].valid || now - sta->rate[0].last >= WF_IDLE))
++			limit = clamp(idle_limit, 16U, 256U);
++	}
++#endif
++	air = wf_air(wf->sta, is_down, now, limit);
++	bytes = wf_credit(wf, target, air, active, now);
++	if (!is_down)
++		wifi_ack_last_up_air = air;
++	else
++		wifi_ack_last_down_air = air;
++	replacement = htons(wf_window(&wf->leg[target], ack, bytes, ntohs(tcph->window), is_down));
++	if (replacement != tcph->window) {
++		inet_proto_csum_replace2(&tcph->check, skb, tcph->window, replacement, false);
++		tcph->window = replacement;
++		if (!is_down)
++			wifi_ack_up_updates++;
++		else
++			wifi_ack_down_updates++;
++	}
++out:
++	spin_unlock_bh(&nf_wifi_ack_lock);
++}

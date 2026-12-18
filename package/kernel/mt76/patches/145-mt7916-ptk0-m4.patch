@@ -1,0 +1,274 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mt7916: deliver only an expected rekey M4 to the AP control port
+
+Apply after 144. The MT7916 strips the CCMP tag even on integrity errors.
+Keep the original skb monitor-only. Compare the entire recovered PDU to
+the authenticator's commitment for this M3 before notifying its owner.
+The pending key never enters the WTBL or the normal receive path.
+
+--- a/mt7915/Makefile
++++ b/mt7915/Makefile
+@@ -6,3 +6,3 @@
+ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+-	     debugfs.o mmio.o
++	     debugfs.o mmio.o ptk0.o
+ 
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -148,4 +148,8 @@
+ struct mt7915_sta {
+ 	struct mt76_wcid wcid; /* must be first */
++	spinlock_t m4_lock;
++	struct timer_list m4_timer;
++	unsigned long m4_deadline;
++	u8 m4_pending[16 + 32];
+ 	bool npu_authorized;
+ 	bool npu_retry_key;
+@@ -476,2 +480,8 @@
++void mt7915_m4_register(struct wiphy *wiphy);
++void mt7915_m4_init(struct mt7915_sta *msta);
++void mt7915_m4_clear(struct mt7915_sta *msta);
++void mt7915_m4_rx(struct mt7915_sta *msta, struct sk_buff *skb, u32 rxd1,
++		  const u8 *pn);
++
+ int mt7915_register_device(struct mt7915_dev *dev);
+ void mt7915_unregister_device(struct mt7915_dev *dev);
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -437,4 +437,6 @@
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_ACK_SIGNAL_SUPPORT);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
++	if (is_mt7916(mdev))
++		mt7915_m4_register(wiphy);
+ 
+ 	if (!is_mt7915(&dev->mt76))
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -422,3 +422,5 @@
+-	if (pairwise)
++	if (pairwise) {
++		mt7915_m4_clear(msta);
+ 		mt7915_npu_retry_key(dev, msta, false);
++	}
+ 
+@@ -826,2 +828,3 @@
++	mt7915_m4_init(msta);
+ 	INIT_LIST_HEAD(&msta->rc_list);
+ 	INIT_LIST_HEAD(&msta->wcid.poll_list);
+@@ -959,2 +962,4 @@
++	timer_shutdown_sync(&msta->m4_timer);
++	mt7915_m4_clear(msta);
+ 	mt7915_intra_sta(dev, sta, false);
+ 	err = mt7915_npu_sta_clear(dev, msta->vif->phy->mt76->band_idx,
+@@ -1936,2 +1941,3 @@
+ 	if (old_state == IEEE80211_STA_AUTHORIZED && new_state < old_state) {
++		mt7915_m4_clear(msta);
+ 		mt7915_intra_sta(dev, sta, false);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -544,2 +544,7 @@
++	if (unlikely(rxd1 & MT_RXD1_NORMAL_ICV_ERR) && unicast && msta &&
++	    !hdr_trans && !status->amsdu && !(rxd2 & MT_RXD2_NORMAL_FRAG) &&
++	    msta->wcid.phy_idx == status->phy_idx && skb->len == 26 + 107)
++		mt7915_m4_rx(msta, skb, rxd1, status->iv);
++
+ 	if (rxv && mode >= MT_PHY_TYPE_HE_SU && !(status->flag & RX_FLAG_8023))
+ 		mt76_connac2_mac_decode_he_radiotap(&dev->mt76, skb, rxv, mode);
+--- /dev/null
++++ b/mt7915/ptk0.c
+@@ -0,0 +1,195 @@
++#include <crypto/aes.h>
++#include <crypto/algapi.h>
++#include <crypto/sha2.h>
++#include <linux/etherdevice.h>
++#include "mt7915.h"
++#include "mac.h"
++
++static void mt7915_m4_wipe(struct mt7915_sta *msta)
++{
++	msta->m4_deadline = 0;
++	memzero_explicit(msta->m4_pending, sizeof(msta->m4_pending));
++}
++
++void mt7915_m4_clear(struct mt7915_sta *msta)
++{
++	spin_lock_bh(&msta->m4_lock);
++	mt7915_m4_wipe(msta);
++	spin_unlock_bh(&msta->m4_lock);
++}
++
++static void mt7915_m4_expire(struct timer_list *timer)
++{
++	struct mt7915_sta *msta = timer_container_of(msta, timer, m4_timer);
++
++	spin_lock_bh(&msta->m4_lock);
++	if (time_after_eq(jiffies, msta->m4_deadline))
++		mt7915_m4_wipe(msta);
++	spin_unlock_bh(&msta->m4_lock);
++}
++
++void mt7915_m4_init(struct mt7915_sta *msta)
++{
++	spin_lock_init(&msta->m4_lock);
++	timer_setup(&msta->m4_timer, mt7915_m4_expire, 0);
++}
++
++static int mt7915_m4_arm(struct wiphy *wiphy, struct wireless_dev *wdev,
++			const void *data, int len)
++{
++	struct ieee80211_vif *vif = wdev_to_ieee80211_vif(wdev);
++	struct ieee80211_sta *sta;
++	struct mt7915_sta *msta;
++	const u8 *peer = data;
++
++	if (!vif || vif->type != NL80211_IFTYPE_AP || !wdev->conn_owner_nlportid ||
++	    !data || (len != ETH_ALEN && len != ETH_ALEN + sizeof(msta->m4_pending)))
++		return -EINVAL;
++
++	rcu_read_lock();
++	sta = ieee80211_find_sta(vif, peer);
++	if (!sta) {
++		rcu_read_unlock();
++		return -ENOENT;
++	}
++	msta = (void *)sta->drv_priv;
++	if (msta->vif != (void *)vif->drv_priv ||
++	    (len > ETH_ALEN && !READ_ONCE(msta->npu_authorized))) {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
++	spin_lock_bh(&msta->m4_lock);
++	mt7915_m4_wipe(msta);
++	if (len > ETH_ALEN && msta->wcid.hw_key_idx == 0) {
++		memcpy(msta->m4_pending, peer + ETH_ALEN, sizeof(msta->m4_pending));
++		msta->m4_deadline = (jiffies + HZ) ?: 1;
++		mod_timer(&msta->m4_timer, msta->m4_deadline);
++	}
++	spin_unlock_bh(&msta->m4_lock);
++	rcu_read_unlock();
++	return 0;
++}
++
++void mt7915_m4_register(struct wiphy *wiphy)
++{
++	static const struct wiphy_vendor_command command = {
++		.info = { .vendor_id = 0x000ce7, .subcmd = 0x50544b01 },
++		.flags = WIPHY_VENDOR_CMD_NEED_NETDEV | WIPHY_VENDOR_CMD_NEED_RUNNING,
++		.doit = mt7915_m4_arm,
++		.policy = VENDOR_CMD_RAW_DATA,
++	};
++
++	wiphy->vendor_commands = &command;
++	wiphy->n_vendor_commands = 1;
++}
++
++struct mt7915_m4_key {
++	struct ieee80211_sta *peer;
++	const u8 *tk;
++};
++
++static void mt7915_m4_active(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			     struct ieee80211_sta *sta,
++			     struct ieee80211_key_conf *key, void *data)
++{
++	struct mt7915_m4_key *active = data;
++
++	if (sta == active->peer && !key->keyidx && key->keylen == 16 &&
++	    key->cipher == WLAN_CIPHER_SUITE_CCMP &&
++	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++		active->tk = key->key;
++}
++
++static int mt7915_m4_ctr(u8 *frame, const u8 *tk, const u8 *peer, const u8 *pn)
++{
++	struct aes_enckey ctx;
++	u8 counter[16] = { 1, 6 }, stream[16];
++	unsigned int offset;
++
++	memcpy(counter + 2, peer, ETH_ALEN);
++	memcpy(counter + 8, pn, 6);
++	if (aes_prepareenckey(&ctx, tk, 16))
++		return -EINVAL;
++	for (offset = 0; offset < 107; offset += 16) {
++		counter[15]++;
++		aes_encrypt(&ctx, stream, counter);
++		crypto_xor(frame + offset, stream, min(16U, 107 - offset));
++	}
++	memzero_explicit(&ctx, sizeof(ctx));
++	memzero_explicit(stream, sizeof(stream));
++	return 0;
++}
++
++static bool mt7915_m4_match(const u8 *frame, const u8 *digest)
++{
++	static const u8 prefix[] = { 0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e,
++				     2, 3, 0, 95, 2, 3, 10 };
++	u8 hash[SHA256_DIGEST_SIZE];
++
++	sha256(frame + 8, 99, hash);
++	return !(crypto_memneq(frame, prefix, sizeof(prefix)) |
++		 crypto_memneq(hash, digest, sizeof(hash)));
++}
++
++void mt7915_m4_rx(struct mt7915_sta *msta, struct sk_buff *skb, u32 rxd1,
++		  const u8 *pn)
++{
++	struct mt7915_m4_key active = { .peer = wcid_to_sta(&msta->wcid) };
++	struct ieee80211_hdr *hdr = (void *)skb->data;
++	struct ieee80211_vif *vif;
++	struct wireless_dev *wdev;
++	struct sk_buff *control;
++	struct ethhdr *eth;
++	u8 frame[107];
++
++	if (!active.peer || !msta->vif || !READ_ONCE(msta->npu_authorized) ||
++	    skb_headlen(skb) != 133 ||
++	    !(rxd1 & MT_RXD1_NORMAL_GROUP_1) || !(rxd1 & MT_RXD1_NORMAL_SEC_DONE) ||
++	    (rxd1 & (MT_RXD1_NORMAL_KEY_ID | MT_RXD1_NORMAL_CM | MT_RXD1_NORMAL_CLM |
++		     MT_RXD1_NORMAL_FCS_ERR | MT_RXD1_NORMAL_TKIP_MIC_ERR)) ||
++	    FIELD_GET(MT_RXD1_NORMAL_SEC_MODE, rxd1) != MT_CIPHER_AES_CCMP ||
++	    (le16_to_cpu(hdr->frame_control) & ~(IEEE80211_FCTL_RETRY |
++		IEEE80211_FCTL_PM | IEEE80211_FCTL_MOREDATA)) !=
++		(IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA |
++		 IEEE80211_FCTL_TODS | IEEE80211_FCTL_PROTECTED) ||
++	    (le16_to_cpu(hdr->seq_ctrl) & IEEE80211_SCTL_FRAG) ||
++	    (skb->data[24] & (IEEE80211_QOS_CTL_A_MSDU_PRESENT | 15)) != 6 ||
++	    is_zero_ether_addr(pn) || !ether_addr_equal(hdr->addr2, active.peer->addr))
++		return;
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	if (vif->type != NL80211_IFTYPE_AP || !ether_addr_equal(hdr->addr1, vif->addr) ||
++	    !ether_addr_equal(hdr->addr3, vif->addr))
++		return;
++	wdev = ieee80211_vif_to_wdev(vif);
++	spin_lock_bh(&msta->m4_lock);
++	if (!msta->m4_deadline || time_after_eq(jiffies, msta->m4_deadline))
++		goto out;
++	ieee80211_iter_keys_rcu(wiphy_to_ieee80211_hw(wdev->wiphy), vif,
++				mt7915_m4_active, &active);
++	if (!active.tk)
++		goto out;
++	memcpy(frame, skb->data + 26, sizeof(frame));
++	if (mt7915_m4_ctr(frame, active.tk, hdr->addr2, pn))
++		goto out;
++	if (!mt7915_m4_match(frame, msta->m4_pending + 16)) {
++		if (mt7915_m4_ctr(frame, msta->m4_pending, hdr->addr2, pn))
++			goto out;
++		if (!mt7915_m4_match(frame, msta->m4_pending + 16))
++			goto out;
++	}
++	control = alloc_skb(ETH_HLEN + 99, GFP_ATOMIC);
++	if (!control)
++		goto out;
++	eth = skb_put(control, ETH_HLEN);
++	ether_addr_copy(eth->h_dest, vif->addr);
++	ether_addr_copy(eth->h_source, hdr->addr2);
++	eth->h_proto = htons(ETH_P_PAE);
++	skb_put_data(control, frame + 8, 99);
++	control->protocol = eth_type_trans(control, wdev->netdev);
++	if (cfg80211_rx_control_port(wdev->netdev, control, false, -1))
++		mt7915_m4_wipe(msta);
++	kfree_skb(control);
++out:
++	memzero_explicit(frame, sizeof(frame));
++	spin_unlock_bh(&msta->m4_lock);
++}

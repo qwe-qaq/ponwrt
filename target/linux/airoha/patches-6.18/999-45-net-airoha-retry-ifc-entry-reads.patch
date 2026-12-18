@@ -1,0 +1,132 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: retry transient FOE reads during IFC migration
+
+An unavailable SRAM snapshot during staging can leave a drained flow
+to be learned after the hardware hash has already changed. Retry one
+failed read in place before abandoning the migration. Keep all tuple,
+generation, ownership and queue checks on the returned snapshot.
+Count failed reads and distinguish them from occupied targets, stale
+bindings, changed tuples and rejected source snapshots.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4094,6 +4094,8 @@
+ 	u32 drain_high, drain_peak, drain_busy;
+ 	u32 home_slot, home_ok;
+ 	u32 home_skip, home_retry, down_first_ok, down_home_ok;
++	u32 slot_retry, slot_miss, slot_busy, slot_stale, slot_tuple, slot_source;
++	u32 enter_skip, stage_skip;
+ 	u64 home_gen;
+ 	bool drained;
+ 	u32 meter_slot, resume_slot, resume_ok, resume_policy, resume_epoch, first_ok;
+@@ -4300,6 +4302,20 @@
+ 	return true;
+ }
+ 
++static struct airoha_foe_entry *ifc_read_slot(struct airoha_ifc *group, u32 slot)
++{
++	struct airoha_foe_entry *entry;
++
++	entry = airoha_ppe_foe_get_entry_locked(group->ppe, slot);
++	if (entry)
++		return entry;
++	group->slot_retry++;
++	entry = airoha_ppe_foe_get_entry_locked(group->ppe, slot);
++	if (!entry)
++		group->slot_miss++;
++	return entry;
++}
++
+ static struct airoha_flow_table_entry *
+ ifc_home_flow(struct airoha_ifc *group, bool enter, bool first, u32 target, u32 *data)
+ {
+@@ -4320,19 +4336,33 @@
+ 	if (!group->automatic || !group->tcp || group->migrated == enter ||
+ 	    (group->direction && (!group->bounded || (enter ? !first : !group->samples))) ||
+ 	    target >= limit || binding->slot >= limit ||
+-	    group->pair[!group->direction].slot >= limit || !ifc_current(group) ||
+-	    ppe->slots[target].owner != AIROHA_PPE_SLOT_OWNER_NONE)
++	    group->pair[!group->direction].slot >= limit)
+ 		return NULL;
+-	if (!first && (!generation || ppe->slots[target].generation != generation + 1))
++	if (!ifc_current(group) ||
++	    (!first && (!generation || ppe->slots[target].generation != generation + 1))) {
++		group->slot_stale++;
+ 		return NULL;
+-	entry = airoha_ppe_foe_get_entry_locked(ppe, target);
+-	if (!entry || (entry->ib1 & AIROHA_FOE_IB1_BIND_STATE))
++	}
++	if (ppe->slots[target].owner != AIROHA_PPE_SLOT_OWNER_NONE) {
++		group->slot_busy++;
+ 		return NULL;
+-	if (!first && (memcmp(&binding->orig, &entry->ipv4.orig_tuple, sizeof(binding->orig)) ||
+-		       memcmp(&binding->nat, &entry->ipv4.new_tuple, sizeof(binding->nat))))
++	}
++	entry = ifc_read_slot(group, target);
++	if (!entry)
+ 		return NULL;
+-	entry = airoha_ppe_foe_get_entry_locked(ppe, binding->slot);
+-	if (!entry || FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) != AIROHA_FOE_STATE_BIND ||
++	if (entry->ib1 & AIROHA_FOE_IB1_BIND_STATE) {
++		group->slot_busy++;
++		return NULL;
++	}
++	if (!first && (memcmp(&binding->orig, &entry->ipv4.orig_tuple, sizeof(binding->orig)) ||
++		       memcmp(&binding->nat, &entry->ipv4.new_tuple, sizeof(binding->nat)))) {
++		group->slot_tuple++;
++		return NULL;
++	}
++	entry = ifc_read_slot(group, binding->slot);
++	if (!entry)
++		return NULL;
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) != AIROHA_FOE_STATE_BIND ||
+ 	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) != PPE_PKT_TYPE_IPV4_HNAPT ||
+ 	    (entry->ib1 & (AIROHA_FOE_IB1_BIND_UDP | AIROHA_FOE_IB1_BIND_PPPOE |
+ 			   AIROHA_FOE_IB1_BIND_VLAN_LAYER)) ||
+@@ -4344,8 +4374,10 @@
+ 	      FIELD_GET(AIROHA_FOE_QID, entry->ipv4.data) != 1)) ||
+ 	    FIELD_GET(AIROHA_FOE_SHAPER_ID, entry->ipv4.data) != 127 ||
+ 	    memcmp(&binding->orig, &entry->ipv4.orig_tuple, sizeof(binding->orig)) ||
+-	    memcmp(&binding->nat, &entry->ipv4.new_tuple, sizeof(binding->nat)))
++	    memcmp(&binding->nat, &entry->ipv4.new_tuple, sizeof(binding->nat))) {
++		group->slot_source++;
+ 		return NULL;
++	}
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, entry);
+ 	hlist_for_each_entry(flow, &ppe->foe_flow[index], list) {
+ 		if (flow->type == FLOW_TYPE_L4 && flow->hash == binding->slot &&
+@@ -4400,7 +4432,10 @@
+ 			continue;
+ 		if (ifc_home_flow(head + index, enter, first[index], targets[index],
+ 				  &data) != flow) {
+-			if (!enter)
++			head->stage_skip++;
++			if (enter)
++				head[index].enter_skip++;
++			else
+ 				head->home_skip++;
+ 			flows[index] = NULL;
+ 			continue;
+@@ -4503,6 +4538,8 @@
+ 			}
+ 			flows[index] = ifc_home_flow(group, enter, first[index], targets[index],
+ 						     NULL);
++			if (enter && !flows[index] && group->tcp)
++				group->enter_skip++;
+ 			if (!enter && !flows[index]) {
+ 				flows[index] = ifc_home_flow(group, false, false,
+ 							     targets[index], NULL);
+@@ -5969,6 +6006,12 @@
+ 		   ifc->first_ok, ifc->down_first_ok, ifc->down_home_ok,
+ 		   ifc->home_skip, ifc->home_retry);
+ 	seq_printf(s, " downdrain=%u drainextend=%u", ifc->down_drain_ok, ifc->drain_extended);
++	seq_printf(s, " slotretry=%u slotmiss=%u slotbusy=%u slotstale=%u",
++		   ifc->slot_retry + ifc[1].slot_retry, ifc->slot_miss + ifc[1].slot_miss,
++		   ifc->slot_busy + ifc[1].slot_busy, ifc->slot_stale + ifc[1].slot_stale);
++	seq_printf(s, " slottuple=%u slotsource=%u enterskip=%u stageskip=%u",
++		   ifc->slot_tuple + ifc[1].slot_tuple, ifc->slot_source + ifc[1].slot_source,
++		   ifc->enter_skip + ifc[1].enter_skip, ifc->stage_skip);
+ 	seq_printf(s, " drainhigh=%u drainpeak=%u drainbusy=%u",
+ 		   ifc->drain_high, ifc->drain_peak, ifc->drain_busy);
+ 	seq_printf(s, " resumeok=%u homeok=%u drainok=%u drainms=%u",

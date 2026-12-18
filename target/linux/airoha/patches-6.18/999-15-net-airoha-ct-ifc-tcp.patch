@@ -1,0 +1,113 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: measure CT TCP NAT pairs without queue changes
+
+Keep TCP MIB samples out of the UDP mailbox. Commands 5 and 6 select
+wired TCP only, with the existing CT endpoints, expiry and binding checks.
+Export 32-bit halves while the lease is active for host calibration.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3697,7 +3697,8 @@
+ 	struct ifc_binding pair[2];
+ 	u32 __iomem *permit;
+ 	u32 policy_gen, dpi_epoch, direction, retries, rejected;
+-	bool automatic, arming, migrated;
++	bool automatic, arming, migrated, tcp;
++	u32 raw[4], raw_ms;
+ 	struct delayed_work work;
+ 	struct airoha_ppe *ppe;
+ 	struct ifc_row saved;
+@@ -3770,7 +3771,7 @@
+ 		d = t->src_ip == 0x0a0a1402;
+ 		if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, e->ib1) != AIROHA_FOE_STATE_BIND ||
+ 		    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->ib1) != PPE_PKT_TYPE_IPV4_HNAPT ||
+-		    !(e->ib1 & AIROHA_FOE_IB1_BIND_UDP) ||
++		    (!!(e->ib1 & AIROHA_FOE_IB1_BIND_UDP) == ifc->tcp) ||
+ 		    t->src_ip != (d ? 0x0a0a1402 : 0x0a0a0a0a) ||
+ 		    t->dest_ip != (d ? 0x0a0a1401 : 0x0a0a1402) ||
+ 		    (d ? t->src_port : t->dest_port) < 47700 ||
+@@ -3966,7 +3967,7 @@
+ 	box = ifc_box(ifc);
+ 	if (time_after_eq(jiffies, ifc->expires)) {
+ 		ifc_stop(ifc);
+-	} else if (!box || (ifc->samples && readl(box + 17) != ifc->seq) ||
++	} else if (!box || (!ifc->tcp && ifc->samples && readl(box + 17) != ifc->seq) ||
+ 		   airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1) ||
+ 		   ifc_page(eth, 3, IFC_GROUP, 0, false, w, 4)) {
+ 		ifc->failures++;
+@@ -4001,12 +4002,21 @@
+ 			old->qid = pair[d].qid;
+ 		}
+ 		spin_lock_bh(&ppe_lock);
+-		if (ifc->automatic && (!ifc_current(ifc) || (ifc->samples && !ifc->permit))) {
++		if (ifc->automatic && (!ifc_current(ifc) ||
++				       (!ifc->tcp && ifc->samples && !ifc->permit))) {
+ 			spin_unlock_bh(&ppe_lock);
+ 			goto reject;
+ 		}
+ 		w[3] &= 0xffffff;
+-		ifc_publish(ifc, box, ifc->epoch, w);
++		/* TCP headers and pure ACKs need independent calibration. Keep
++		 * raw counts local and never grant the UDP policy permission.
++		 */
++		if (ifc->tcp) {
++			memcpy(ifc->raw, w, sizeof(ifc->raw));
++			ifc->raw_ms = ktime_to_ms(ktime_get());
++		} else {
++			ifc_publish(ifc, box, ifc->epoch, w);
++		}
+ 		spin_unlock_bh(&ppe_lock);
+ 		ifc->samples++;
+ wait:
+@@ -4044,7 +4054,7 @@
+ 	}
+ 	if (ifc_transfer(eth, &ifc->saved, IFC_SAVE))
+ 		return -ETIMEDOUT;
+-	row.tcam[0][1][0] = IPPROTO_UDP;
++	row.tcam[0][1][0] = ifc->tcp ? IPPROTO_TCP : IPPROTO_UDP;
+ 	row.tcam[0][1][1] = 0xff;
+ 	row.tcam[0][2][0] = down ? 0x0a0a1401 : 0x0a0a1402;
+ 	row.tcam[0][3][0] = down ? 0x0a0a1402 : 0x0a0a0a0a;
+@@ -4087,7 +4097,7 @@
+ 	mutex_lock(&flow_offload_mutex);
+ 	if (ifc->stopping || ifc->isolated)
+ 		err = -EIO;
+-	else if (value > 4)
++	else if (value > 6)
+ 		err = -EINVAL;
+ 	else if (!value) {
+ 		ifc->arming = false;
+@@ -4097,6 +4107,7 @@
+ 		err = -EBUSY;
+ 	} else {
+ 		ifc->automatic = value > 2;
++		ifc->tcp = value > 4;
+ 		ifc->direction = (value - 1) & 1;
+ 		ifc->samples = 0;
+ 		ifc->migrated = false;
+@@ -4127,18 +4138,22 @@
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 	box = ifc_box(ifc);
+-	if (ifc->active && ifc->samples && box) {
++	if (!ifc->tcp && ifc->active && ifc->samples && box) {
+ 		ack = readl(box + 17);
+ 		kbps = readl(box + 18);
+ 		decision = readl(box + 19);
+ 		if (ack != ifc->seq || ack != readl(box + 17))
+ 			kbps = decision = 0;
+ 	}
+-	seq_printf(s, "ready=%u active=%u isolated=%u epoch=%u samples=%u failures=%u seq=%u ack=%u kbps=%u decision=%u automatic=%u direction=%u arming=%u migrated=%u rejected=%u qid=%u\n",
++	seq_printf(s, "ready=%u active=%u isolated=%u epoch=%u samples=%u failures=%u seq=%u ack=%u kbps=%u decision=%u automatic=%u direction=%u arming=%u migrated=%u rejected=%u qid=%u tcp=%u",
+ 		   !!box, ifc->active, ifc->isolated, ifc->epoch, ifc->samples,
+ 		   ifc->failures, ifc->seq, ack, kbps, decision, ifc->automatic,
+ 		   ifc->direction, ifc->arming, ifc->migrated, ifc->rejected,
+-		   ifc->automatic && ifc->active ? ifc->pair[ifc->direction].qid : 0);
++		   ifc->automatic && ifc->active ? ifc->pair[ifc->direction].qid : 0, ifc->tcp);
++	if (ifc->tcp && ifc->active && ifc->samples)
++		seq_printf(s, " ms=%u blo=%u bhi=%u plo=%u phi=%u", ifc->raw_ms,
++			   ifc->raw[0], ifc->raw[1], ifc->raw[2], ifc->raw[3]);
++	seq_putc(s, '\n');
+ 	mutex_unlock(&flow_offload_mutex);
+ 	return 0;
+ }

@@ -1,0 +1,293 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: bound CT IFC observation to an exclusive timed lease
+
+Publish split hardware counters to Core 4 and restore both banks on exit.
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -814,6 +814,7 @@
+ 
+ 	bool prebind_hooks_registered;
+ 	struct airoha_npu __rcu *audit_npu;
++	struct airoha_ifc *ifc;
+ 
+ 	u32 sqm_chan_mask[AIROHA_MAX_NUM_QDMA];
+ 	u32 sqm_chan_rate[AIROHA_MAX_NUM_QDMA][32];
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3669,6 +3669,242 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
++/* CT lab observer. The kernel is the only user of the indirect IFC port.
++ * Reserve one directional counter for a bounded test, never change queues.
++ */
++#define IFC_V1 0x49464331
++#define IFC_BOX 0x61d000
++#define IFC_ROW 50
++#define IFC_GROUP 30
++
++struct ifc_row {
++	u32 tcam[2][9][2], action[3][3];
++};
++
++struct airoha_ifc {
++	struct delayed_work work;
++	struct airoha_ppe *ppe;
++	struct ifc_row saved;
++	unsigned long expires;
++	u32 cfg, epoch, seq, samples, failures;
++	bool active, isolated, stopping;
++};
++
++static int ifc_page(struct airoha_eth *eth, u32 bank, u32 id, u32 page,
++		    bool write, u32 *words, int count)
++{
++	u32 val;
++	int i, err;
++
++	if (write)
++		for (i = 0; i < count; i++)
++			airoha_fe_wr(eth, 0x210 + i * 4, words[i]);
++	wmb();
++	airoha_fe_wr(eth, 0x204, 1 | (write << 1) | (bank << 4) |
++		     (page << 8) | (id << 16));
++	err = read_poll_timeout(airoha_fe_rr, val, val & BIT(31), 1, 1000,
++				false, eth, 0x204);
++	if (!err && !write)
++		for (i = 0; i < count; i++)
++			words[i] = airoha_fe_rr(eth, 0x210 + i * 4);
++	return err;
++}
++
++enum ifc_op { IFC_SAVE, IFC_INSTALL, IFC_RESTORE };
++
++static int ifc_transfer(struct airoha_eth *eth, struct ifc_row *row, enum ifc_op op)
++{
++	static const int sizes[] = { 2, 3, 1 };
++	int b, p, err;
++
++	for (b = 0; b < (op == IFC_INSTALL ? 1 : 2); b++)
++		for (p = 0; p < 9; p++) {
++			err = ifc_page(eth, b, IFC_ROW, p, op != IFC_SAVE,
++				       row->tcam[b][p], 2);
++			if (err)
++				return err;
++		}
++	for (p = 0; p < 3; p++) {
++		err = ifc_page(eth, 2, IFC_ROW, p, op != IFC_SAVE,
++			       row->action[p], sizes[p]);
++		if (err)
++			return err;
++	}
++	return 0;
++}
++
++static u32 __iomem *ifc_box(struct airoha_ifc *ifc)
++{
++	struct airoha_npu *npu;
++	u32 __iomem *box;
++
++	npu = rcu_dereference_protected(ifc->ppe->audit_npu,
++					lockdep_is_held(&flow_offload_mutex));
++	if (!npu || !npu->binary_base || npu->binary_size < IFC_BOX + 80)
++		return NULL;
++	box = npu->binary_base + IFC_BOX;
++	return readl(box + 16) == IFC_V1 ? box : NULL;
++}
++
++static void ifc_publish(struct airoha_ifc *ifc, u32 __iomem *box, u32 epoch, u32 *w)
++{
++	int i;
++
++	ifc->seq += 2;
++	if (!ifc->seq)
++		ifc->seq = 2;
++	writel(ifc->seq - 1, box);
++	wmb();
++	writel(IFC_V1, box + 1);
++	writel(epoch, box + 2);
++	writel(ktime_to_ms(ktime_get()), box + 3);
++	for (i = 0; i < 4; i++)
++		writel(w ? w[i] : 0, box + 4 + i);
++	wmb();
++	writel(ifc->seq, box);
++}
++
++static int ifc_stop(struct airoha_ifc *ifc)
++{
++	struct airoha_eth *eth = ifc->ppe->eth;
++	struct ifc_row check = {};
++	u32 __iomem *box = ifc_box(ifc);
++
++	ifc->active = false;
++	if (box)
++		ifc_publish(ifc, box, 0, NULL);
++	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg);
++	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != ifc->cfg ||
++	    ifc_transfer(eth, &ifc->saved, IFC_RESTORE) ||
++	    ifc_transfer(eth, &check, IFC_SAVE) ||
++	    memcmp(&check, &ifc->saved, sizeof(check))) {
++		ifc->isolated = true;
++		ifc->failures++;
++		dev_err(eth->dev, "IFC restore failed, observer isolated\n");
++		return -EIO;
++	}
++	return 0;
++}
++
++static void ifc_tick(struct work_struct *work)
++{
++	struct airoha_ifc *ifc = container_of(to_delayed_work(work), struct airoha_ifc, work);
++	struct airoha_eth *eth = ifc->ppe->eth;
++	u32 __iomem *box;
++	u32 w[4];
++
++	mutex_lock(&flow_offload_mutex);
++	if (!ifc->active)
++		goto out;
++	box = ifc_box(ifc);
++	if (time_after_eq(jiffies, ifc->expires)) {
++		ifc_stop(ifc);
++	} else if (!box || (ifc->samples && readl(box + 17) != ifc->seq) ||
++		   airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1) ||
++		   ifc_page(eth, 3, IFC_GROUP, 0, false, w, 4)) {
++		ifc->failures++;
++		ifc_stop(ifc);
++	} else {
++		w[3] &= 0xffffff;
++		ifc_publish(ifc, box, ifc->epoch, w);
++		ifc->samples++;
++		schedule_delayed_work(&ifc->work, msecs_to_jiffies(510));
++	}
++out:
++	mutex_unlock(&flow_offload_mutex);
++}
++
++static int ifc_start(struct airoha_ifc *ifc, bool down)
++{
++	struct airoha_eth *eth = ifc->ppe->eth;
++	struct ifc_row row = {}, check = {};
++	u32 __iomem *box = ifc_box(ifc);
++	u32 action;
++	int i;
++
++	if (!box || !airoha_ppe_use_cpu_init(eth) || !(airoha_fe_rr(eth, 0x70) & 4))
++		return -ENODEV;
++	ifc->cfg = airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG);
++	if (ifc->cfg & FE_IFC_EN_MASK)
++		return -EBUSY;
++	for (i = 0; i < 64; i++) {
++		if (ifc_page(eth, 2, i, 2, false, &action, 1))
++			return -ETIMEDOUT;
++		if (action & BIT(31))
++			return -EBUSY;
++	}
++	if (ifc_transfer(eth, &ifc->saved, IFC_SAVE))
++		return -ETIMEDOUT;
++	row.tcam[0][1][0] = IPPROTO_UDP;
++	row.tcam[0][1][1] = 0xff;
++	row.tcam[0][2][0] = down ? 0x0a0a1401 : 0x0a0a1402;
++	row.tcam[0][3][0] = down ? 0x0a0a1402 : 0x0a0a0a0a;
++	row.tcam[0][6][0] = down ? (47611U << 16) | 47601 : (47601U << 16) | 47611;
++	row.tcam[0][2][1] = row.tcam[0][3][1] = row.tcam[0][6][1] = ~0U;
++	row.tcam[0][8][0] = 0x42;
++	row.tcam[0][8][1] = 0xc2;
++	row.action[2][0] = 0xc8000000 | (IFC_GROUP << 16);
++	if (ifc_transfer(eth, &row, IFC_INSTALL) || ifc_transfer(eth, &check, IFC_SAVE) ||
++	    memcmp(row.action, check.action, sizeof(row.action)))
++		goto rollback;
++	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg | 1);
++	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != (ifc->cfg | 1))
++		goto rollback;
++	if (!++ifc->epoch)
++		ifc->epoch++;
++	ifc->samples = 0;
++	ifc->active = true;
++	ifc->expires = jiffies + 15 * HZ;
++	mod_delayed_work(system_wq, &ifc->work, 0);
++	return 0;
++rollback:
++	ifc->failures++;
++	ifc_stop(ifc);
++	return -EIO;
++}
++
++static int ifc_set(void *data, u64 value)
++{
++	struct airoha_ifc *ifc = data;
++	int err = 0;
++
++	mutex_lock(&flow_offload_mutex);
++	if (ifc->stopping || ifc->isolated)
++		err = -EIO;
++	else if (value > 2)
++		err = -EINVAL;
++	else if (!value && ifc->active)
++		err = ifc_stop(ifc);
++	else if (value)
++		err = ifc->active ? -EBUSY : ifc_start(ifc, value == 2);
++	mutex_unlock(&flow_offload_mutex);
++	return err;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(ifc_control, NULL, ifc_set, "%llu\n");
++
++static int ifc_status_show(struct seq_file *s, void *unused)
++{
++	struct airoha_ifc *ifc = s->private;
++	u32 __iomem *box;
++	u32 ack = 0, kbps = 0, decision = 0;
++
++	mutex_lock(&flow_offload_mutex);
++	box = ifc_box(ifc);
++	if (ifc->active && ifc->samples && box) {
++		ack = readl(box + 17);
++		kbps = readl(box + 18);
++		decision = readl(box + 19);
++		if (ack != ifc->seq || ack != readl(box + 17))
++			kbps = decision = 0;
++	}
++	seq_printf(s, "ready=%u active=%u isolated=%u epoch=%u samples=%u failures=%u seq=%u ack=%u kbps=%u decision=%u\n",
++		   !!box, ifc->active, ifc->isolated, ifc->epoch, ifc->samples,
++		   ifc->failures, ifc->seq, ack, kbps, decision);
++	mutex_unlock(&flow_offload_mutex);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ifc_status);
++
+ int airoha_ppe_init(struct airoha_eth *eth)
+ {
+ 	int foe_size, err, ppe_num_stats_entries;
+@@ -3739,6 +3975,17 @@
+ 	err = airoha_ppe_debugfs_init(ppe);
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
++	if (of_machine_is_compatible("fiberhome,hg5585f-ct")) {
++		struct airoha_ifc *ifc = devm_kzalloc(eth->dev, sizeof(*ifc), GFP_KERNEL);
++
++		if (ifc) {
++			ppe->ifc = ifc;
++			ifc->ppe = ppe;
++			INIT_DELAYED_WORK(&ifc->work, ifc_tick);
++			debugfs_create_file("ifc_test", 0200, ppe->debugfs_dir, ifc, &ifc_control);
++			debugfs_create_file("ifc_status", 0400, ppe->debugfs_dir, ifc, &ifc_status_fops);
++		}
++	}
+ 	debugfs_create_file("intra_flows", 0400, ppe->debugfs_dir, ppe,
+ 			    &airoha_intra_fops);
+ 	schedule_delayed_work(&ppe->intra_gc, 2 * HZ);
+@@ -3894,6 +4141,14 @@
+ 	unsigned int bucket;
+ 	bool was_initialized;
+ 
++	if (ppe->ifc) {
++		mutex_lock(&flow_offload_mutex);
++		ppe->ifc->stopping = true;
++		if (ppe->ifc->active)
++			ifc_stop(ppe->ifc);
++		mutex_unlock(&flow_offload_mutex);
++		cancel_delayed_work_sync(&ppe->ifc->work);
++	}
+ 	mutex_lock(&flow_offload_mutex);
+ 	if (ppe->prebind_hooks_registered) {
+ 		rcu_assign_pointer(nf_flow_prebind_tap, NULL);

@@ -1,0 +1,83 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: retire migrated AN7581 five-tuple bindings
+
+When IFC changes the hardware hash, invalidate the previous live entry
+before replacing its software handle. Check ownership, generation and
+key under ppe_lock. Leave the old handle intact on SRAM access errors.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1368,6 +1368,39 @@
+ 	return err;
+ }
+ 
++/* IFC can move one direction to a different hardware bucket. Retire
++ * only our previous binding, keeping the software flow for relearning.
++ */
++static int airoha_ppe_retire_binding(struct airoha_ppe *ppe,
++				     struct airoha_flow_table_entry *e)
++{
++	struct airoha_ppe_slot *slot = &ppe->slots[e->hash];
++	struct airoha_foe_entry *old, invalid;
++	int err;
++
++	lockdep_assert_held(&ppe_lock);
++	if (slot->owner != AIROHA_PPE_SLOT_OWNER_NF ||
++	    slot->generation != e->slot_gen)
++		goto detach;
++
++	old = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
++	if (!old)
++		return -EIO;
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, old->ib1) ==
++	    AIROHA_FOE_STATE_BIND && airoha_ppe_foe_compare_entry(e, old)) {
++		invalid = *old;
++		invalid.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++		err = airoha_ppe_foe_write_entry(ppe, &invalid, e->hash, false);
++		if (err)
++			return err;
++	}
++	slot->owner = AIROHA_PPE_SLOT_OWNER_NONE;
++	slot->generation++;
++detach:
++	e->hash = 0xffff;
++	return 0;
++}
++
+ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 				       struct airoha_flow_table_entry *e)
+ {
+@@ -1635,15 +1668,31 @@
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
++		if (airoha_is_7581(ppe->eth) && e->type == FLOW_TYPE_L4 &&
++		    e->hash != 0xffff && e->hash != hash) {
++			u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
++					     e->data.ib1);
++
++			if ((type == PPE_PKT_TYPE_IPV4_HNAPT ||
++			     type == PPE_PKT_TYPE_IPV6_ROUTE_5T) &&
++			    airoha_ppe_retire_binding(ppe, e))
++				goto unlock;
++		}
++
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					 AIROHA_FOE_STATE_BIND);
+ 		if (airoha_is_7581(ppe->eth))
+ 			airoha_ppe_bind_dscp(skb, &e->data, rx_wlan);
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
+-		commit_done = true;
++		/* A timed-out SRAM write may still complete. Keep its owner
++		 * for teardown, but do not continue processing this packet.
++		 */
++		commit_done = !airoha_ppe_foe_commit_entry(ppe, &e->data,
++							   hash, rx_wlan);
+ 		e->hash = hash;
+ 		e->slot_gen = ppe->slots[hash].generation;
++		if (!commit_done)
++			goto unlock;
+ 	}
+ 
+ 	if (commit_done)

@@ -1,0 +1,73 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: keep negotiated TCP ECN on the software flowtable
+
+A pure ACK can trigger binding even when the connection carries ECT data.
+The PPE then overwrites the ECN field on subsequent data segments.
+
+Record the ECN offer and response from accepted SYN packets in conntrack.
+Pass the result to both flow rules so AN7581 can decline hardware offload
+when ECN preservation is enabled. Keep the packet check for UDP and TCP
+connections picked up after the handshake.
+
+---
+--- a/include/linux/netfilter/nf_conntrack_tcp.h
++++ b/include/linux/netfilter/nf_conntrack_tcp.h
+@@ -12,6 +12,7 @@ struct ip_ct_tcp_state {
+ 	u_int32_t	td_maxack;	/* max of ack */
+ 	u_int8_t	td_scale;	/* window scale factor */
+ 	u_int8_t	flags;		/* per direction options */
++	bool		ecn;
+ };
+ 
+ struct ip_ct_tcp {
+--- a/net/netfilter/nf_conntrack_proto_tcp.c
++++ b/net/netfilter/nf_conntrack_proto_tcp.c
+@@ -1313,6 +1313,11 @@ int nf_conntrack_tcp_packet(struct nf_conn *ct,
+ 	ct->proto.tcp.last_index = index;
+ 	ct->proto.tcp.last_dir = dir;
+ 
++	if (th->syn) {
++		bool ecn = th->ack ? th->ece || th->cwr || th->ae : th->ece && th->cwr;
++
++		WRITE_ONCE(ct->proto.tcp.seen[dir].ecn, ecn);
++	}
+ 	ct->proto.tcp.state = new_state;
+ 	if (old_state != new_state
+ 	    && new_state == TCP_CONNTRACK_FIN_WAIT)
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -442,6 +442,7 @@ struct flow_rule {
+ 	struct flow_match	match;
+ 	/* A bridge fastpath must preserve the IP TTL and IPv6 hop limit. */
+ 	bool			is_bridge;
++	bool			tcp_ecn;
+ 	struct flow_action	action;
+ };
+ 
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -857,6 +857,11 @@ nf_flow_offload_rule_alloc(struct net *net,
+ 	if (other_tuple->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH)
+ 		other_dst = other_tuple->dst_cache;
+ 
++	if (tuple->l4proto == IPPROTO_TCP)
++		flow_rule->rule->tcp_ecn =
++			READ_ONCE(flow->ct->proto.tcp.seen[IP_CT_DIR_ORIGINAL].ecn) &&
++			READ_ONCE(flow->ct->proto.tcp.seen[IP_CT_DIR_REPLY].ecn);
++
+ 	err = nf_flow_rule_match(&flow_rule->match, tuple, other_dst);
+ 	if (err < 0)
+ 		goto err_flow_match;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -2962,6 +2962,10 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	int err, i, offload_type;
+ 	u16 addr_type = 0;
+ 
++	if (rule->tcp_ecn && airoha_is_7581(eth) &&
++	    READ_ONCE(eth->ppe->preserve_ecn))
++		return -EOPNOTSUPP;
++
+ 	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+ 			      airoha_flow_table_params))
+ 		return -EEXIST;

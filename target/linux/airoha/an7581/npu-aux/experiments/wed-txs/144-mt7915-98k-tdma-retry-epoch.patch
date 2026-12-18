@@ -1,0 +1,157 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mt76: mt7915: gate CT TDMA retry history on station and PTK changes
+
+Only the TRY1 lab firmware consumes these per-WCID generations. Pause
+matching during a pairwise key transition and invalidate the old tag
+before WCID reuse. Leave 98K BA state intact.
+
+---
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -377,6 +377,7 @@
+ 				  &mvif->sta;
+ 	struct mt76_wcid *wcid = &msta->wcid;
+ 	u8 *wcid_keyidx = &wcid->hw_key_idx;
++	bool pairwise = sta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE);
+ 	int idx = key->keyidx;
+ 	int err = 0, i;
+ 
+@@ -417,6 +418,9 @@
+ 	}
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++
++	if (pairwise)
++		mt7915_npu_retry_key(dev, msta, false);
+ 
+ 	/* Key changes retire ClankerNPU BA state before the new replay epoch.
+ 	 * On 98K RX-only NPU, MT7916 MAC decrypts frames before WFDMA and keeps
+@@ -464,6 +468,8 @@
+ 	err = mt76_connac_mcu_add_key(&dev->mt76, vif, &msta->bip,
+ 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
+ 				      &msta->wcid, cmd);
++	if (!err && pairwise)
++		mt7915_npu_retry_key(dev, msta, true);
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -823,6 +829,7 @@
+ 	msta->wcid.sta_disabled = 1;
+ 	msta->wcid.idx = idx;
+ 	msta->wcid.phy_idx = ext_phy;
++	mt7915_npu_retry_key(dev, msta, false);
+ 	msta->jiffies = jiffies;
+ 
+ 	if (sta->tdls)
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -148,6 +148,7 @@
+ struct mt7915_sta {
+ 	struct mt76_wcid wcid; /* must be first */
+ 	bool npu_authorized;
++	bool npu_retry_key;
+ 	u64 intra_gen;
+ 
+ 	struct mt7915_vif *vif;
+@@ -599,6 +600,8 @@
+ void mt7915_intra_sta(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ 		      bool authorized);
+ void mt7915_intra_flush(struct mt7915_dev *dev);
++void mt7915_npu_retry_key(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			  bool installed);
+ bool mt7915_npu_active(struct mt7915_dev *dev);
+ bool mt7915_npu_is_98k(struct mt7915_dev *dev);
+ int mt7915_npu_init(struct mt7915_dev *dev);
+@@ -615,6 +618,11 @@
+ void mt7915_npu_rx_status(struct mt7915_dev *dev, struct sk_buff *skb, u32 info);
+ void mt7915_npu_debugfs(struct mt7915_dev *dev, struct dentry *dir);
+ #else
++static inline void mt7915_npu_retry_key(struct mt7915_dev *dev,
++				       struct mt7915_sta *msta, bool installed)
++{
++}
++
+ static inline void mt7915_intra_sta(struct mt7915_dev *dev,
+ 				    struct ieee80211_sta *sta, bool authorized)
+ {
+--- a/mt7915/npu.c
++++ b/mt7915/npu.c
+@@ -156,6 +156,53 @@
+ 	spin_unlock_bh(&mt7915_intra_lock);
+ }
+ 
++/* TRY1 is present only in the opt-in CT TDMA0 retry image. The driver
++ * owns these halfwords. Zero and odd values bypass suppression.
++ */
++static void mt7915_retry_epoch(struct mt7915_dev *dev, u16 wcid, bool enable)
++{
++	struct airoha_npu *npu;
++	void __iomem *word;
++	u16 old, next;
++
++	lockdep_assert_held(&mt7915_intra_lock);
++	if (!wcid || wcid > MT7915_NPU_STA_MAX || !mt7915_npu_is_98k(dev) ||
++	    !(dev->npu->band_mask & BIT(0)))
++		return;
++	npu = dev->npu->npu;
++	if (!npu->binary_base || npu->binary_phys != 0x84000000 ||
++	    npu->binary_size < SZ_256K ||
++	    readl(npu->binary_base + 0x3f53c) != 0x31595254)
++		return;
++	word = npu->binary_base + 0x3f540 + 2 * wcid;
++	old = readw(word);
++	if (old == U16_MAX || enable == (old && !(old & 1)))
++		return;
++	next = old ? old + 1 : 2;
++	writew(next, word);
++	readw(word);
++}
++
++static void mt7915_retry_pause(struct mt7915_dev *dev)
++{
++	int i;
++
++	spin_lock_bh(&mt7915_intra_lock);
++	for (i = 1; i <= MT7915_NPU_STA_MAX; i++)
++		mt7915_retry_epoch(dev, i, false);
++	spin_unlock_bh(&mt7915_intra_lock);
++}
++
++void mt7915_npu_retry_key(struct mt7915_dev *dev, struct mt7915_sta *msta,
++			  bool installed)
++{
++	spin_lock_bh(&mt7915_intra_lock);
++	msta->npu_retry_key = installed;
++	mt7915_retry_epoch(dev, msta->wcid.idx,
++			   installed && msta->npu_authorized);
++	spin_unlock_bh(&mt7915_intra_lock);
++}
++
+ void mt7915_intra_sta(struct mt7915_dev *dev, struct ieee80211_sta *sta,
+ 		      bool authorized)
+ {
+@@ -163,6 +210,8 @@
+ 
+ 	spin_lock_bh(&mt7915_intra_lock);
+ 	WRITE_ONCE(msta->npu_authorized, authorized);
++	mt7915_retry_epoch(dev, msta->wcid.idx,
++			   authorized && msta->npu_retry_key);
+ 	msta->intra_gen = atomic64_inc_return(&mt7915_intra_generation);
+ 	if (dev->npu)
+ 		airoha_ppe_intra_flush_sta(dev->npu->ppe,
+@@ -465,6 +514,7 @@
+ 
+ 	if (!priv)
+ 		return 0;
++	mt7915_retry_pause(dev);
+ 	mt7915_intra_flush(dev);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
+@@ -928,6 +978,7 @@
+ 		return 0;
+ 	if (priv->retired)
+ 		return -ESHUTDOWN;
++	mt7915_retry_pause(dev);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(priv->q); i++) {
+ 		struct mt7915_npu_queue *q = &priv->q[i];

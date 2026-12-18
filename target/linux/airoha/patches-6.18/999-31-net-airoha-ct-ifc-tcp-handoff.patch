@@ -1,0 +1,459 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: prioritize Q3 during CT TCP demotion
+
+New Q1 packets can overtake the tail of a shaped Q3 TCP stream.
+Publish bounded Q3 observations without write permission and wait
+for Core 4 to acknowledge a bulk decision. A zero Q1 weight led to
+drops under concurrent Q3 traffic. Switch just the channel's mode to
+WRR3 for strict Q3 priority and keep the low queues' weights intact.
+Verify the mode before granting permission and restore the saved mode
+on every exit, including failed readback and revocation.
+
+Poll the rewrite at 200-300 us intervals. Stop draining on Q1 service,
+the LMGR FIFO bound, two quiet Q3 samples, a Q1 drop or a rate-scaled
+deadline. Withdraw an unused grant before restoring the scheduler.
+
+Use the same handoff for bounded tests and persistent scheduling.
+Keep existing Q1 flows on the immediate path and report cumulative
+outcomes across both groups with keys accepted by the LuCI observer.
+Keep the mailbox ABI unchanged.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -966,6 +966,15 @@ int airoha_ppe_set_audit_dpi_mode(struct
+ struct seq_file;
+ int airoha_npu_sqm_qos_write(struct airoha_ppe *ppe, const char *buf);
+ void airoha_npu_sqm_qos_show(struct seq_file *m, struct airoha_ppe *ppe);
++int airoha_npu_sqm_chan_mode_get(struct airoha_ppe *ppe, u32 bank, u32 channel,
++				 enum tx_sched_mode *mode);
++int airoha_npu_sqm_chan_mode_set(struct airoha_ppe *ppe, u32 bank, u32 channel,
++				 enum tx_sched_mode mode);
++bool airoha_npu_sqm_resolve_handoff_chan(struct airoha_ppe *ppe, u8 pse_port,
++					 u8 ch, u32 *bank_out, u32 *rate_kbps_out);
++bool airoha_npu_sqm_read_handoff_cntrs(struct airoha_ppe *ppe, u32 bank, u32 ch,
++				       u32 *q3_tx, u32 *q1_tx, u32 *q1_drop);
++u32 airoha_npu_sqm_qdma_backlog(struct airoha_ppe *ppe, u32 bank);
+ 
+ #ifdef CONFIG_DEBUG_FS
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4303,6 +4303,123 @@ static void airoha_npu_sqm_cntr_disarm(s
+ 	ppe->sqm_cntr_armed[bank] = false;
+ }
+ 
++int airoha_npu_sqm_chan_mode_get(struct airoha_ppe *ppe, u32 bank, u32 channel,
++				 enum tx_sched_mode *mode)
++{
++	struct airoha_qdma *qdma;
++	u32 value;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (bank >= AIROHA_MAX_NUM_QDMA || channel >= 32 || !mode)
++		return -EINVAL;
++	qdma = &ppe->eth->qdma[bank];
++	if (!qdma->regs)
++		return -ENODEV;
++
++	value = airoha_qdma_rr(qdma, REG_CHAN_QOS_MODE(channel >> 3));
++	*mode = field_get(CHAN_QOS_MODE_MASK(channel & 7), value);
++	return 0;
++}
++
++int airoha_npu_sqm_chan_mode_set(struct airoha_ppe *ppe, u32 bank, u32 channel,
++				 enum tx_sched_mode mode)
++{
++	enum tx_sched_mode actual;
++	struct airoha_qdma *qdma;
++	u32 mask;
++	int err;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (bank >= AIROHA_MAX_NUM_QDMA || channel >= 32 || (u32)mode > TC_SCH_WRR2)
++		return -EINVAL;
++	qdma = &ppe->eth->qdma[bank];
++	if (!qdma->regs)
++		return -ENODEV;
++
++	mask = CHAN_QOS_MODE_MASK(channel & 7);
++	airoha_qdma_rmw(qdma, REG_CHAN_QOS_MODE(channel >> 3), mask, field_prep(mask, mode));
++	err = airoha_npu_sqm_chan_mode_get(ppe, bank, channel, &actual);
++	if (err)
++		return err;
++	return actual == mode ? 0 : -EIO;
++}
++
++bool airoha_npu_sqm_resolve_handoff_chan(struct airoha_ppe *ppe, u8 pse_port,
++					 u8 ch, u32 *bank_out, u32 *rate_kbps_out)
++{
++	u32 port_id = pse_port == FE_PSE_PORT_GDM4 ? AIROHA_GDM4_IDX : pse_port;
++	struct airoha_eth *eth = ppe->eth;
++	u32 bank = AIROHA_MAX_NUM_QDMA;
++	unsigned int i, j;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (pse_port == FE_PSE_PORT_GDM3 || ch >= 32)
++		return false;
++
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		struct airoha_gdm_port *port = eth->ports[i];
++
++		if (!port || port->id != port_id)
++			continue;
++		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
++			struct airoha_gdm_dev *gdev = port->devs[j];
++			struct airoha_qdma *qdma;
++
++			if (!gdev || netdev_from_priv(gdev)->reg_state != NETREG_REGISTERED)
++				continue;
++			qdma = rcu_dereference(gdev->qdma);
++			if (qdma) {
++				bank = qdma - &eth->qdma[0];
++				break;
++			}
++		}
++		break;
++	}
++	rcu_read_unlock();
++
++	if (bank >= AIROHA_MAX_NUM_QDMA || !eth->qdma[bank].regs ||
++	    !(ppe->sqm_chan_mask[bank] & BIT(ch)) || !ppe->sqm_chan_rate[bank][ch])
++		return false;
++
++	*bank_out = bank;
++	*rate_kbps_out = ppe->sqm_chan_rate[bank][ch];
++	return true;
++}
++
++bool airoha_npu_sqm_read_handoff_cntrs(struct airoha_ppe *ppe, u32 bank, u32 ch,
++				       u32 *q3_tx, u32 *q1_tx, u32 *q1_drop)
++{
++	struct airoha_eth *eth = ppe->eth;
++	struct airoha_qdma *qdma;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (bank >= AIROHA_MAX_NUM_QDMA || !eth->qdma[bank].regs ||
++	    !ppe->sqm_cntr_armed[bank] || ppe->sqm_cntr_chan[bank] != ch)
++		return false;
++
++	qdma = &eth->qdma[bank];
++	*q3_tx = airoha_qdma_rr(qdma, REG_CNTR_VAL(AIROHA_SQM_CNTR_TX_BASE + 3));
++	*q1_tx = airoha_qdma_rr(qdma, REG_CNTR_VAL(AIROHA_SQM_CNTR_TX_BASE + 1));
++	*q1_drop = airoha_qdma_rr(qdma, REG_CNTR_VAL(AIROHA_SQM_CNTR_DROP_BASE + 1));
++	return true;
++}
++
++u32 airoha_npu_sqm_qdma_backlog(struct airoha_ppe *ppe, u32 bank)
++{
++	struct airoha_qdma *qdma;
++	u32 total, free;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (bank >= AIROHA_MAX_NUM_QDMA || !ppe->eth->qdma[bank].regs)
++		return 0;
++
++	qdma = &ppe->eth->qdma[bank];
++	total = airoha_qdma_rr(qdma, REG_LMGR_INIT_CFG) & HW_FWD_DESC_NUM_MASK;
++	free = airoha_qdma_rr(qdma, REG_LMGR_FREE_DSCP) & GENMASK(17, 0);
++	return total > free ? total - free : 0;
++}
++
+ static int airoha_npu_sqm_disable_meters(struct airoha_eth *eth)
+ {
+ 	struct airoha_npu_meter_lock __iomem *mlock;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3860,6 +3860,7 @@ struct airoha_ifc {
+ 	struct ifc_row saved;
+ 	unsigned long expires;
+ 	u32 cfg, epoch, seq, samples, failures;
++	u32 handoff_ok, handoff_fail, handoff_abort, handoff_timeout, handoff_ms;
+ 	bool active, isolated, stopping;
+ };
+ 
+@@ -4050,7 +4051,14 @@ static bool ifc_observe_only(const struc
+ 	return ifc->tcp && !ifc->bounded;
+ }
+ 
+-static void ifc_publish(struct airoha_ifc *ifc, u32 __iomem *box, u32 epoch, u32 *w)
++static bool ifc_needs_tcp_handoff(const struct airoha_ifc *g)
++{
++	return g->automatic && g->tcp && g->bounded && g->migrated &&
++	       g->pair[g->direction].qid == 3;
++}
++
++static void ifc_publish(struct airoha_ifc *ifc, u32 __iomem *box, u32 epoch,
++			u32 *w, bool defer_permit)
+ {
+ 	int i;
+ 
+@@ -4071,7 +4079,7 @@ static void ifc_publish(struct airoha_if
+ 		writel(lower_32_bits(b->generation), box + 13);
+ 		writel(upper_32_bits(b->generation), box + 14);
+ 		writel(ifc->policy_gen, box + 15);
+-		writel(ifc->direction + 1, box + 8);
++		writel(defer_permit ? 0 : ifc->direction + 1, box + 8);
+ 		ifc->permit = box + 8;
+ 	} else {
+ 		writel(0, box + 8);
+@@ -4091,6 +4099,171 @@ static u32 ifc_policy_gen(u32 __iomem *b
+ 	return readl(box - (IFC_BOX - 0x5e6010) / sizeof(u32));
+ }
+ 
++static bool ifc_grant_handoff(struct airoha_ifc *g, u32 __iomem *box)
++{
++	bool valid;
++
++	spin_lock_bh(&ppe_lock);
++	valid = g->permit && ifc_current(g) &&
++		ifc_policy_gen(ifc_box(g - g->index)) == g->policy_gen;
++	if (valid) {
++		writel(g->direction + 1, box + 8);
++		/* Order the grant before a competing slot revocation. */
++		wmb();
++	}
++	spin_unlock_bh(&ppe_lock);
++	return valid;
++}
++
++static bool ifc_handoff_q3(struct airoha_ifc *g, u8 *pse_port, u8 *ch)
++{
++	struct airoha_foe_entry *entry;
++	bool valid = false;
++
++	spin_lock_bh(&ppe_lock);
++	if (g->permit && ifc_current(g)) {
++		entry = airoha_ppe_foe_get_entry_locked(g->ppe, g->pair[g->direction].slot);
++		if (entry && FIELD_GET(AIROHA_FOE_QID, entry->ipv4.data) == 3) {
++			*pse_port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, entry->ipv4.ib2);
++			*ch = FIELD_GET(AIROHA_FOE_CHANNEL, entry->ipv4.data);
++			valid = true;
++		}
++	}
++	spin_unlock_bh(&ppe_lock);
++	return valid;
++}
++
++static void ifc_finish_tcp_handoff(struct airoha_ifc *g, u32 __iomem *box)
++{
++	u32 bank, rate_kbps, backlog, max_drain_ms, idle_ticks = 0;
++	u32 q3_start, q3_prev, q3_now, drop_start, drops;
++	struct airoha_ppe *ppe = g->ppe;
++	bool armed, rewritten = false;
++	enum tx_sched_mode old_mode;
++	u32 q1_tx_start, q1_tx_now;
++	ktime_t start, phase;
++	u8 pse_port, ch;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	start = ktime_get();
++	while (readl(box + 17) != g->seq) {
++		if (ktime_ms_delta(ktime_get(), start) >= 15)
++			return;
++		usleep_range(100, 200);
++	}
++	if (readl(box + 19) != 2 || !ifc_handoff_q3(g, &pse_port, &ch))
++		return;
++	if (!airoha_npu_sqm_resolve_handoff_chan(ppe, pse_port, ch, &bank, &rate_kbps)) {
++		ifc_grant_handoff(g, box);
++		return;
++	}
++
++	if (airoha_npu_sqm_chan_mode_get(ppe, bank, ch, &old_mode)) {
++		g->handoff_fail++;
++		return;
++	}
++	if (old_mode == TC_SCH_SP || old_mode >= TC_SCH_WRR3)
++		return;
++	if (airoha_npu_sqm_chan_mode_set(ppe, bank, ch, TC_SCH_WRR3)) {
++		g->handoff_fail++;
++		goto restore;
++	}
++	armed = airoha_npu_sqm_read_handoff_cntrs(ppe, bank, ch, &q3_prev,
++						  &q1_tx_now, &drop_start);
++	if (!ifc_grant_handoff(g, box))
++		goto restore;
++
++	phase = ktime_get();
++	do {
++		struct airoha_foe_entry *entry;
++
++		usleep_range(200, 300);
++		if (armed && airoha_npu_sqm_read_handoff_cntrs(ppe, bank, ch, &q3_now,
++							       &q1_tx_now, &drops) &&
++		    drops > drop_start) {
++			g->handoff_abort++;
++			goto withdraw;
++		}
++		spin_lock_bh(&ppe_lock);
++		if (!g->permit || !ifc_current(g)) {
++			spin_unlock_bh(&ppe_lock);
++			goto withdraw;
++		}
++		entry = airoha_ppe_foe_get_entry_locked(ppe, g->pair[g->direction].slot);
++		rewritten = entry && FIELD_GET(AIROHA_FOE_QID, entry->ipv4.data) == 1;
++		spin_unlock_bh(&ppe_lock);
++	} while (!rewritten && ktime_ms_delta(ktime_get(), phase) < 25);
++	if (!rewritten) {
++		g->handoff_timeout++;
++		goto withdraw;
++	}
++
++	if (armed)
++		armed = airoha_npu_sqm_read_handoff_cntrs(ppe, bank, ch, &q3_start,
++							  &q1_tx_start, &drops);
++	backlog = airoha_npu_sqm_qdma_backlog(ppe, bank);
++	max_drain_ms = backlog * 1500U * 8U / max(rate_kbps, 1000U);
++	max_drain_ms = clamp_t(u32, max_drain_ms + 25U, 20U, armed ? 160U : 80U);
++	if (armed) {
++		if (drops > drop_start) {
++			g->handoff_abort++;
++			goto restore;
++		}
++		q3_prev = q3_start;
++	}
++	phase = ktime_get();
++	while (ktime_ms_delta(ktime_get(), phase) < max_drain_ms) {
++		bool valid;
++
++		usleep_range(900, 1100);
++		spin_lock_bh(&ppe_lock);
++		valid = g->permit && ifc_current(g);
++		spin_unlock_bh(&ppe_lock);
++		if (!valid)
++			break;
++		if (!armed || !airoha_npu_sqm_read_handoff_cntrs(ppe, bank, ch, &q3_now,
++								 &q1_tx_now, &drops))
++			continue;
++		if (drops > drop_start) {
++			g->handoff_abort++;
++			break;
++		}
++		if (q1_tx_now > q1_tx_start || q3_now - q3_start >= backlog)
++			break;
++		if (q3_now == q3_prev) {
++			if (++idle_ticks >= 2)
++				break;
++		} else {
++			idle_ticks = 0;
++		}
++		q3_prev = q3_now;
++	}
++	goto restore;
++
++withdraw:
++	spin_lock_bh(&ppe_lock);
++	if (g->permit) {
++		writel(0, box + 8);
++		/* Withdraw the unused grant before restoring the scheduler. */
++		wmb();
++	}
++	spin_unlock_bh(&ppe_lock);
++restore:
++	if (airoha_npu_sqm_chan_mode_set(ppe, bank, ch, old_mode)) {
++		g->handoff_fail++;
++		if (airoha_npu_sqm_chan_mode_set(ppe, bank, ch, old_mode))
++			dev_warn_ratelimited(ppe->eth->dev,
++					     "failed to restore QDMA%u ch%u mode %u\n",
++					     bank, ch, old_mode);
++	}
++	if (rewritten) {
++		g->pair[g->direction].qid = 1;
++		g->handoff_ok++;
++		g->handoff_ms = ktime_ms_delta(ktime_get(), start);
++		(g - g->index)->handoff_ms = g->handoff_ms;
++	}
++}
++
+ static int ifc_stop(struct airoha_ifc *ifc)
+ {
+ 	struct airoha_eth *eth = ifc->ppe->eth;
+@@ -4110,7 +4283,7 @@ static int ifc_stop(struct airoha_ifc *i
+ 		u32 __iomem *box = ifc_box(&ifc[i]);
+ 
+ 		if (box)
+-			ifc_publish(&ifc[i], box, 0, NULL);
++			ifc_publish(&ifc[i], box, 0, NULL, false);
+ 	}
+ 	airoha_fe_wr(eth, REG_FE_CSR_IFC_CFG, ifc->cfg);
+ 	if (airoha_fe_rr(eth, REG_FE_CSR_IFC_CFG) != ifc->cfg)
+@@ -4388,7 +4561,7 @@ static int ifc_disable_group(struct airo
+ 	g->permit = NULL;
+ 	wmb();
+ 	spin_unlock_bh(&ppe_lock);
+-	ifc_publish(g, box, 0, NULL);
++	ifc_publish(g, box, 0, NULL, false);
+ 	if (ifc_page(eth, 2, IFC_ROW + g->index, 2, true, &disabled, 1) ||
+ 	    ifc_page(eth, 2, IFC_ROW + g->index, 2, false, &disabled, 1) || disabled)
+ 		return -EIO;
+@@ -4425,6 +4598,7 @@ static int ifc_poll_group(struct airoha_
+ 	u32 __iomem *box = ifc_box(g);
+ 	struct ifc_binding *pair = NULL;
+ 	u32 i, w[4];
++	bool defer;
+ 	int err;
+ 
+ 	if (!box)
+@@ -4463,13 +4637,19 @@ static int ifc_poll_group(struct airoha_
+ 		spin_unlock_bh(&ppe_lock);
+ 		return -ESTALE;
+ 	}
+-	ifc_publish(g, box, g->lease, w);
++	defer = ifc_needs_tcp_handoff(g);
++	ifc_publish(g, box, g->lease, w, defer);
+ 	if (g->tcp) {
+ 		memcpy(g->raw, w, sizeof(g->raw));
+ 		g->raw_ms = readl(box + 3);
+ 	}
+ 	g->samples++;
+ 	spin_unlock_bh(&ppe_lock);
++	if (defer) {
++		ifc_finish_tcp_handoff(g, box);
++		if (readl(box + 17) == g->seq)
++			*decision = readl(box + 19);
++	}
+ 	return 0;
+ }
+ 
+@@ -4638,6 +4818,7 @@ static void ifc_tick(struct work_struct
+ 	struct ifc_binding pair[IFC_CAPACITY][2];
+ 	u32 __iomem *box[IFC_CAPACITY];
+ 	u32 w[IFC_CAPACITY][4];
++	bool defer[IFC_CAPACITY] = {};
+ 	unsigned int i, d;
+ 	bool waiting = false;
+ 	int err;
+@@ -4717,13 +4898,17 @@ static void ifc_tick(struct work_struct
+ 			g->raw_ms = ktime_to_ms(ktime_get());
+ 		}
+ 		if (!ifc_observe_only(g)) {
+-			ifc_publish(g, box[i], ifc->epoch, w[i]);
++			defer[i] = ifc_needs_tcp_handoff(g);
++			ifc_publish(g, box[i], ifc->epoch, w[i], defer[i]);
+ 			if (g->bounded)
+ 				g->raw_ms = readl(box[i] + 3);
+ 		}
+ 		g->samples++;
+ 	}
+ 	spin_unlock_bh(&ppe_lock);
++	for (i = 0; i < ifc->count; i++)
++		if (defer[i])
++			ifc_finish_tcp_handoff(&ifc[i], box[i]);
+ next:
+ 	schedule_delayed_work(&ifc->work, msecs_to_jiffies(510));
+ 	goto out;
+@@ -5019,7 +5204,11 @@ static int ifc_status_show(struct seq_fi
+ 			   peer_valid && g->migrated, g->seq, ack, kbps, decision,
+ 			   peer_valid ? g->pair[g->direction].qid : 0);
+ 	}
+-	seq_putc(s, '\n');
++	seq_printf(s, " handoffok=%u handofffail=%u handoffabort=%u handofftimeout=%u handoffms=%u\n",
++		   ifc->handoff_ok + ifc[1].handoff_ok,
++		   ifc->handoff_fail + ifc[1].handoff_fail,
++		   ifc->handoff_abort + ifc[1].handoff_abort,
++		   ifc->handoff_timeout + ifc[1].handoff_timeout, ifc->handoff_ms);
+ 	mutex_unlock(&flow_offload_mutex);
+ 	return 0;
+ }

@@ -1,0 +1,331 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+
+CLI=/usr/sbin/airoha-npu-audit
+RULES=/var/run/airoha-npu-audit.rules
+SETTINGS=/var/run/airoha-npu-audit.settings
+OAF_DB=/etc/airoha-npu-audit/oaf.db
+OAF_CFG=/etc/airoha-npu-audit/custom_oaf.cfg
+SQM_QOS=/sys/kernel/debug/ppe/sqm_qos
+RTT_SERVICE=airoha-npu-sqm-rtt
+
+load_settings() {
+	if grep -q "^config sqm 'global'" /etc/config/airoha_npu_audit 2>/dev/null; then
+		sed -i "s/^config sqm 'global'/config sqm 'sqm_global'/" /etc/config/airoha_npu_audit 2>/dev/null || :
+	fi
+	config_load airoha_npu_audit
+	config_get_bool enabled global enabled 0
+	config_get dpi_mode global dpi_mode 1
+	config_get port_scan global port_scan_thresh 20
+	config_get fanout global fanout_thresh 30
+	config_get flow_flood global flow_flood_thresh 128
+	config_get samples global max_sample_pkts 8
+	[ "$port_scan" -le 32 ] 2>/dev/null || port_scan=32
+	[ "$fanout" -le 32 ] 2>/dev/null || fanout=32
+	settings="$enabled $dpi_mode $port_scan $fanout $flow_flood $samples"
+
+	sqm_enabled="$(uci -q get airoha_npu_audit.@sqm[0].enabled || echo 0)"
+	sqm_preserve_ecn="$(uci -q get airoha_npu_audit.@sqm[0].preserve_ecn || echo 0)"
+	if [ -e /sys/kernel/debug/ppe/preserve_ecn ]; then
+		[ "$sqm_preserve_ecn" = 1 ] || sqm_preserve_ecn=0
+		echo "$sqm_preserve_ecn" > /sys/kernel/debug/ppe/preserve_ecn || return 1
+	fi
+	sqm_ul="$(uci -q get airoha_npu_audit.@sqm[0].ul_kbps || echo 100000)"
+	sqm_dl="$(uci -q get airoha_npu_audit.@sqm[0].dl_kbps || echo 500000)"
+	sqm_wed_ch8_kbps="$(uci -q get airoha_npu_audit.@sqm[0].sqm_wed_ch8_kbps || echo 0)"
+	sqm_bulk_idle="$(uci -q get airoha_npu_audit.@sqm[0].bulk_pct_idle || echo 95)"
+	sqm_bulk_game="$(uci -q get airoha_npu_audit.@sqm[0].bulk_pct_game || echo 60)"
+	sqm_bt_idle="$(uci -q get airoha_npu_audit.@sqm[0].bt_pct_idle || echo 70)"
+	sqm_bt_game="$(uci -q get airoha_npu_audit.@sqm[0].bt_pct_game || echo 25)"
+	sqm_bucket="$(uci -q get airoha_npu_audit.@sqm[0].bucket_kib || echo 128)"
+	sqm_demote="$(uci -q get airoha_npu_audit.@sqm[0].auto_demote || echo 0)"
+	sqm_ifc_auto="$(uci -q get airoha_npu_audit.@sqm[0].ifc_auto || echo 0)"
+	sqm_demote_sec="$(uci -q get airoha_npu_audit.@sqm[0].auto_demote_sec || echo 3)"
+	sqm_hold="$(uci -q get airoha_npu_audit.@sqm[0].game_hold_ms || echo 3000)"
+	sqm_wred="$(uci -q get airoha_npu_audit.@sqm[0].wred || echo 1)"
+	sqm_rtt_probe="$(uci -q get airoha_npu_audit.@sqm[0].rtt_probe || echo 0)"
+	sqm_rtt_target="$(uci -q get airoha_npu_audit.@sqm[0].rtt_target || echo 223.5.5.5)"
+	sqm_rtt_thresh="$(uci -q get airoha_npu_audit.@sqm[0].rtt_thresh_ms || echo 15)"
+	sqm_wan_if="$(uci -q get airoha_npu_audit.@sqm[0].wan_if || echo '')"
+}
+
+append_rule() {
+	local section="$1" rule_enabled type severity value
+	config_get_bool rule_enabled "$section" enabled 0
+	[ "$rule_enabled" = 1 ] || return 0
+	config_get type "$section" type
+	config_get severity "$section" severity med
+	config_get value "$section" value
+	case "$type" in suffix|exact|ip|port) ;; *) rule_error=1; return ;; esac
+	case "$severity" in low|med|high|1|2|3) ;; *) rule_error=1; return ;; esac
+	case "$value" in ''|*[![:graph:]]*|*'#'*) rule_error=1; return ;; esac
+	printf '%s %s %s\n' "$type" "$severity" "$value" >> "$rules_tmp" || rule_error=1
+}
+
+generate_rules() {
+	local rules_tmp rule_error=0
+	umask 077
+	rules_tmp=$(mktemp "${RULES}.XXXXXX") || return 1
+	config_foreach append_rule rule
+	if [ "$rule_error" != 0 ]; then
+		rm -f "$rules_tmp"
+		return 1
+	fi
+	mv -f "$rules_tmp" "$RULES"
+}
+
+resolve_phys_dev() {
+	local d="$1" phys=""
+	[ -n "$d" ] || return 0
+	case "$d" in
+		pppoe-*)
+			local ifname="${d#pppoe-}"
+			phys="$(ubus call "network.interface.${ifname}" status 2>/dev/null | jsonfilter -q -e '@.device' 2>/dev/null)"
+			if [ -z "$phys" ]; then
+				phys="$(ubus call network.interface dump 2>/dev/null | jsonfilter -q -e "@.interface[@.l3_device='${d}'].device" 2>/dev/null | head -n 1)"
+			fi
+			[ -n "$phys" ] && d="$phys"
+			;;
+	esac
+	if [ ! -e "/sys/class/net/${d%%.*}/device" ] && [ ! -r "/sys/class/net/${d%%.*}/phys_port_name" ]; then
+		local low
+		for low in "/sys/class/net/$d"/lower_*; do
+			[ -e "$low" ] || continue
+			d="${low##*/lower_}"
+			break
+		done
+	fi
+	printf '%s' "${d%%.*}"
+}
+
+detect_wan_hw() {
+	local dev="$sqm_wan_if" raw=""
+	wan_dev=""
+	wan_bank=1
+	wan_chan=2
+	wan_pse=2
+	wan_gdm=1
+
+	if [ -n "$dev" ]; then
+		if [ ! -d "/sys/class/net/${dev%%.*}" ]; then
+			raw="$(ubus call "network.interface.${dev}" status 2>/dev/null | jsonfilter -q -e '@.device' -e '@.l3_device' 2>/dev/null | head -n 1)"
+			[ -n "$raw" ] && dev="$raw"
+		fi
+	else
+		if [ -r /proc/net/route ]; then
+			dev="$(awk '$2 == "00000000" && $1 != "lo" && $1 != "br-lan" { print $1; exit }' /proc/net/route 2>/dev/null)"
+		fi
+		if [ -z "$dev" ]; then
+			dev="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="lo" && $(i+1)!="br-lan"){print $(i+1); exit}}')"
+		fi
+		if [ -z "$dev" ]; then
+			dev="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -q -e '@.l3_device' -e '@.device' 2>/dev/null | head -n 1)"
+		fi
+		if [ -z "$dev" ]; then
+			dev="$(ubus call network.interface dump 2>/dev/null | jsonfilter -q -e '@.interface[@.up=true && @.interface!="loopback" && @.interface!="lan"].device' 2>/dev/null | head -n 1)"
+		fi
+	fi
+
+	dev="$(resolve_phys_dev "$dev")"
+	wan_dev="$dev"
+	[ -n "$dev" ] || return 1
+
+	if [ -r "$SQM_QOS" ]; then
+		local line gdm qdma ch
+		line="$(grep "^port ${dev} " "$SQM_QOS" | head -n 1)"
+		if [ -n "$line" ]; then
+			gdm="$(echo "$line" | sed -n 's/.*gdm=\([0-9]*\).*/\1/p')"
+			qdma="$(echo "$line" | sed -n 's/.*qdma=\([0-9]*\).*/\1/p')"
+			ch="$(echo "$line" | sed -n 's/.*chan=\([0-9]*\).*/\1/p')"
+			[ -n "$qdma" ] && wan_bank="$qdma"
+			[ -n "$ch" ] && wan_chan="$ch"
+			if [ -n "$gdm" ]; then
+				wan_gdm=$((gdm - 1))
+				if [ "$gdm" = 4 ]; then
+					wan_pse=9
+				else
+					wan_pse="$gdm"
+				fi
+			fi
+			return 0
+		fi
+	fi
+
+	# DSA slave port under GDM1 (QDMA0)
+	if [ -r "/sys/class/net/$dev/phys_port_name" ]; then
+		local pname dport
+		pname="$(cat "/sys/class/net/$dev/phys_port_name" 2>/dev/null)"
+		dport="${pname#p}"
+		case "$dport" in
+		''|*[!0-9]*) ;;
+		*)
+			wan_bank=0
+			wan_chan=$((dport % 4))
+			wan_pse=1
+			wan_gdm=0
+			return 0
+			;;
+		esac
+	fi
+	return 1
+}
+
+stop_rtt_probe() {
+	ubus -S call service delete "{\"name\":\"$RTT_SERVICE\"}" >/dev/null 2>&1 || :
+}
+
+start_rtt_probe() {
+	stop_rtt_probe
+	[ "$sqm_rtt_probe" = 1 ] || return 0
+	. /lib/functions/procd.sh
+	procd_open_service "$RTT_SERVICE"
+	procd_open_instance
+	procd_set_param command /etc/init.d/airoha-npu-audit rtt_probe_loop "$sqm_rtt_target"
+	procd_set_param respawn
+	procd_close_instance
+	procd_close_service
+}
+
+apply_sqm() {
+	if [ "$sqm_enabled" = 1 ]; then
+		detect_wan_hw || return 1
+		local lan_bank=0 lan_chan=0 wan_chan_ov=0 wan_chan_orig="$wan_chan"
+		if [ -r "$SQM_QOS" ]; then
+			local lline="" lq lc
+			if [ "$wan_dev" != "lan1" ]; then
+				lline="$(grep '^port lan1 ' "$SQM_QOS" | head -n 1)"
+			fi
+			if [ -z "$lline" ] && [ "$wan_dev" != "eth0" ]; then
+				lline="$(grep '^port eth0 ' "$SQM_QOS" | head -n 1)"
+			fi
+			if [ -n "$lline" ]; then
+				lq="$(echo "$lline" | sed -n 's/.*qdma=\([0-9]*\).*/\1/p')"
+				lc="$(echo "$lline" | sed -n 's/.*chan=\([0-9]*\).*/\1/p')"
+				[ -n "$lq" ] && lan_bank="$lq"
+				[ -n "$lc" ] && lan_chan="$lc"
+			fi
+		fi
+		# Avoid QDMA channel collision between DSA WAN (e.g. lan4 -> bank 0 ch 0) and LAN1 (bank 0 ch 0)
+		if [ "$wan_bank" = "$lan_bank" ] && [ "$wan_chan" = "$lan_chan" ]; then
+			wan_chan_orig="$wan_chan"
+			if [ "$lan_chan" = 2 ]; then
+				wan_chan=3
+			else
+				wan_chan=2
+			fi
+			wan_chan_ov=$((wan_chan + 1))
+		fi
+		"$CLI" sqm-apply \
+			--ul-kbps "$sqm_ul" --dl-kbps "$sqm_dl" \
+			--wed-ch8-kbps "$sqm_wed_ch8_kbps" \
+			--bulk-idle "$sqm_bulk_idle" --bulk-game "$sqm_bulk_game" \
+			--bt-idle "$sqm_bt_idle" --bt-game "$sqm_bt_game" \
+			--bucket-kib "$sqm_bucket" --auto-demote "$sqm_demote" \
+			--ifc-auto "$sqm_ifc_auto" \
+			--auto-demote-sec "$sqm_demote_sec" --game-hold-ms "$sqm_hold" \
+			--wan-bank "$wan_bank" --wan-chan "$wan_chan" \
+			--wan-pse-port "$wan_pse" --wan-gdm-idx "$wan_gdm" \
+			--wan-chan-ov "$wan_chan_ov" --wan-chan-orig "$wan_chan_orig" \
+			--lan-bank "$lan_bank" --lan-chan "$lan_chan" \
+			--wred "$sqm_wred" --rtt-probe "$sqm_rtt_probe" \
+			--rtt-thresh-ms "$sqm_rtt_thresh" || return 1
+		printf '%s\n' "$wan_dev" > /var/run/airoha-npu-audit.wan
+		start_rtt_probe
+	else
+		stop_rtt_probe
+		rm -f /var/run/airoha-npu-audit.wan
+		"$CLI" sqm-stop >/dev/null 2>&1 || return 1
+	fi
+}
+
+PPE_CONFIG=/sys/kernel/debug/ppe/config
+BOOT_SERVICE=airoha-npu-audit-boot
+
+ppe_ready() {
+	grep -qx 'ppe_initialized: 1' "$PPE_CONFIG"
+}
+
+boot() {
+	load_settings || return 1
+	[ "$enabled" = 1 ] || [ "$sqm_enabled" = 1 ] || return 0
+	if [ ! -r "$PPE_CONFIG" ] || [ ! -e /sys/kernel/debug/airoha_npu_aux/shm ] || ppe_ready; then
+		start
+		return $?
+	fi
+	. /lib/functions/procd.sh
+	procd_open_service "$BOOT_SERVICE"
+	procd_open_instance
+	procd_set_param command /etc/init.d/airoha-npu-audit wait_for_ppe
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+	procd_close_service
+}
+
+extra_command "wait_for_ppe" "Start the configured auditor when the PPE is ready"
+extra_command "rtt_probe_loop" "Run optional 1Hz ICMP RTT probe for NPU SQM"
+
+wait_for_ppe() {
+	logger -t airoha-npu-audit "Waiting for hardware flow offload before starting the auditor"
+	while ! ppe_ready; do sleep 2; done
+	start_engine
+}
+
+rtt_probe_loop() {
+	local target="${1:-223.5.5.5}" rtt
+	while true; do
+		rtt="$(ping -c 1 -W 1 "$target" 2>/dev/null | sed -n 's/.*time=\([0-9]*\).*/\1/p' | head -n 1)"
+		if [ -n "$rtt" ] && [ "$rtt" -gt 0 ] 2>/dev/null; then
+			"$CLI" sqm-rtt "$rtt" >/dev/null 2>&1 || :
+		fi
+		sleep 1
+	done
+}
+
+cancel_boot_wait() {
+	ubus -S call service delete "{\"name\":\"$BOOT_SERVICE\"}" >/dev/null 2>&1 || :
+}
+
+start() {
+	cancel_boot_wait
+	start_engine
+}
+
+start_engine() {
+	load_settings || return 1
+	[ "$enabled" = 1 ] || [ "$sqm_enabled" = 1 ] || return 0
+	generate_rules || return 1
+	detect_wan_hw || wan_pse=0
+	"$CLI" start --audit "$enabled" --wan-pse-port "$wan_pse" --dpi-mode "$dpi_mode" --port-scan "$port_scan" \
+		--fanout "$fanout" --flow-flood "$flow_flood" \
+		--max-sample-pkts "$samples" --rules "$RULES" \
+		--oaf-db "$OAF_DB" --oaf-cfg "$OAF_CFG" || return 1
+	printf '%s\n' "$settings" > "$SETTINGS"
+	apply_sqm
+}
+
+stop() {
+	cancel_boot_wait
+	stop_rtt_probe
+	"$CLI" stop || return 1
+	rm -f "$SETTINGS" /var/run/airoha-npu-audit.wan
+}
+
+reload() {
+	load_settings || return 1
+	if [ "$enabled" != 1 ] && [ "$sqm_enabled" != 1 ]; then
+		stop
+		return $?
+	fi
+	if [ -r "$SETTINGS" ] && [ "$(cat "$SETTINGS")" = "$settings" ] &&
+		"$CLI" status --json | grep -q '"running":true'; then
+		generate_rules || return 1
+		"$CLI" rules-load "$RULES" || return 1
+		"$CLI" oaf-load --oaf-db "$OAF_DB" --oaf-cfg "$OAF_CFG" || return 1
+		apply_sqm
+	else
+		start
+	fi
+}

@@ -1,0 +1,83 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: learn directional DSCP at AN7581 PPE bind
+
+A single netfilter packet supplies both directional flow keys. The WED
+template also leaves the DS field zero. Read the matching directional
+packet at bind time, keeping WDMA routing and queue selection intact.
+Only use plain IPv4 and IPv6 five-tuples with a verified transport header.
+Leave ECN out of static flow state.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -18,2 +18,3 @@
+ #include <linux/udp.h>
++#include <net/inet_ecn.h>
+ #include <net/ip.h>
+@@ -1527,2 +1528,60 @@
++/* The flowtable supplies the same DSCP for both directions. Learn each
++ * direction at its own bind, including the direct WDMA path. Ethernet RX
++ * already pulled the MAC header, whereas mt76 passes a complete frame.
++ * IB2 is constant for the binding. Never latch ECN from a single packet.
++ */
++static void airoha_ppe_bind_dscp(struct sk_buff *skb,
++				 struct airoha_foe_entry *entry, bool rx_wlan)
++{
++	unsigned int off = rx_wlan ? ETH_HLEN : 0;
++	u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
++	u8 proto = entry->ib1 & AIROHA_FOE_IB1_BIND_UDP ? IPPROTO_UDP : IPPROTO_TCP;
++	__be16 ports[2];
++	u16 sport, dport;
++	u32 *ib2;
++	u8 ds;
++
++	if (type == PPE_PKT_TYPE_IPV4_HNAPT) {
++		struct iphdr buf, *ip;
++
++		ip = skb_header_pointer(skb, off, sizeof(buf), &buf);
++		if (!ip || ip->version != 4 || ip->ihl < 5 || ip_is_fragment(ip) ||
++		    ip->protocol != proto ||
++		    ntohl(ip->saddr) != entry->ipv4.orig_tuple.src_ip ||
++		    ntohl(ip->daddr) != entry->ipv4.orig_tuple.dest_ip)
++			return;
++		off += ip->ihl * 4;
++		sport = entry->ipv4.orig_tuple.src_port;
++		dport = entry->ipv4.orig_tuple.dest_port;
++		ib2 = &entry->ipv4.ib2;
++		ds = ip->tos;
++	} else if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
++		struct ipv6hdr buf, *ip;
++		int i;
++
++		ip = skb_header_pointer(skb, off, sizeof(buf), &buf);
++		if (!ip || ip->version != 6 || ip->nexthdr != proto)
++			return;
++		for (i = 0; i < 4; i++)
++			if (ntohl(ip->saddr.s6_addr32[i]) != entry->ipv6.src_ip[i] ||
++			    ntohl(ip->daddr.s6_addr32[i]) != entry->ipv6.dest_ip[i])
++				return;
++		off += sizeof(*ip);
++		sport = entry->ipv6.src_port;
++		dport = entry->ipv6.dest_port;
++		ib2 = &entry->ipv6.ib2;
++		ds = ipv6_get_dsfield(ip);
++	} else {
++		return;
++	}
++
++	if (skb_copy_bits(skb, off, ports, sizeof(ports)) ||
++	    ntohs(ports[0]) != sport || ntohs(ports[1]) != dport)
++		return;
++
++	*ib2 = (*ib2 & ~AIROHA_FOE_IB2_DSCP) |
++	       FIELD_PREP(AIROHA_FOE_IB2_DSCP, ds & INET_DSCP_MASK);
++}
++
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+@@ -1580,4 +1639,6 @@
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					 AIROHA_FOE_STATE_BIND);
++		if (airoha_is_7581(ppe->eth))
++			airoha_ppe_bind_dscp(skb, &e->data, rx_wlan);
+ 		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
+ 		commit_done = true;
