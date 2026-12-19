@@ -1,0 +1,20 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: mt76: mt7915: keep 98K RX translation on secondary stop
+
+RX_HDR_TRANS is shared by both bands while MAC_INIT_CTRL selects one
+band. Turning off the secondary PHY also disabled Ethernet translation
+for the running primary PHY, bypassing TDMA and PPE uplink learning.
+Keep translation enabled on 98K until the last PHY stops.
+
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -123,7 +123,8 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ 
+ 	if (phy != &dev->phy) {
+ 		mt76_connac_mcu_set_pm(&dev->mt76, phy->mt76->band_idx, 1);
+-		mt7915_mcu_set_mac(dev, phy->mt76->band_idx, false, false);
++		mt7915_mcu_set_mac(dev, phy->mt76->band_idx, false,
++				    mt7915_npu_is_98k(dev) && mt7915_dev_running(dev));
+ 	}
+ 
+ 	if (!mt7915_dev_running(dev)) {
