@@ -52,6 +52,8 @@ sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bis
 #  Or use the ImmortalWrt one-click script to install dependencies
 sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_environment.sh)'
 
+#  For the AN7581 MT7916 RX retry filter, also install the RV32 toolchain
+sudo apt install -y gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf
 
 #  Clone the source code
 git clone https://github.com/pbs05/ponwrt.git

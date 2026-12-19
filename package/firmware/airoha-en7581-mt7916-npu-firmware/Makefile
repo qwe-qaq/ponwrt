@@ -1,11 +1,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=airoha-en7581-mt7916-npu-firmware
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 PKG_CONFIG_DEPENDS:=CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD
 PKG_CONFIG_DEPENDS+=CONFIG_AIROHA_MT7916_PIPELINE_ORDER
 PKG_CONFIG_DEPENDS+=CONFIG_AIROHA_MT7916_TDMA_ENQUEUE_LOCK
+PKG_CONFIG_DEPENDS+=CONFIG_AIROHA_MT7916_TDMA_RETRY_DEDUP
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -46,6 +47,14 @@ define Package/airoha-en7581-mt7916-npu-firmware/config
 		  Fence lock acquisition, descriptor publication and the TDMA doorbell.
 		  Reject invalid buffer IDs and descriptor lengths. The trampoline
 		  occupies reserved instruction memory above the per-core stacks.
+	config AIROHA_MT7916_TDMA_RETRY_DEDUP
+		bool "Suppress duplicate protected Wi-Fi RX retries on both TDMA rings"
+		depends on AIROHA_MT7916_TDMA_ENQUEUE_LOCK
+		default y
+		help
+		  Drop duplicate protected QoS RX retries (IPv4 TCP/UDP/ICMP and IPv6)
+		  inside the TDMA enqueue trampoline, gated by per-WCID key
+		  generations maintained by mt7915e.
 endef
 
 define Build/Compile
@@ -57,6 +66,9 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/en7581_MT7916_npu_rv32.bin)
 	$(if $(CONFIG_AIROHA_MT7916_TDMA_ENQUEUE_LOCK),$(STAGING_DIR_HOST)/bin/python3 \
 		./tools/tdma_enqueue_lock.py $(PKG_BUILD_DIR)/en7581_MT7916_npu_rv32.bin \
+		$(PKG_BUILD_DIR)/en7581_MT7916_npu_rv32.bin)
+	$(if $(CONFIG_AIROHA_MT7916_TDMA_RETRY_DEDUP),$(STAGING_DIR_HOST)/bin/python3 \
+		./tools/tdma_retry.py $(PKG_BUILD_DIR)/en7581_MT7916_npu_rv32.bin \
 		$(PKG_BUILD_DIR)/en7581_MT7916_npu_rv32.bin)
 endef
 

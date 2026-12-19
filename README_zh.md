@@ -51,6 +51,9 @@ sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bis
 #  或者使用ImmortalWrt一键脚本安装依赖
 sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_environment.sh)'
 
+#  构建 AN7581 MT7916 接收重传过滤功能还需安装 RV32 工具链
+sudo apt install -y gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf
+
 #  拉取源码
 git clone https://github.com/pbs05/ponwrt.git
 cd ponwrt

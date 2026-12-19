@@ -49,6 +49,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             asciidoc autoconf automake autopoint binutils bison build-essential \
+            binutils-riscv64-unknown-elf gcc-riscv64-unknown-elf \
             bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
             gettext git g++-multilib gcc-multilib gperf help2man intltool \
             libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
