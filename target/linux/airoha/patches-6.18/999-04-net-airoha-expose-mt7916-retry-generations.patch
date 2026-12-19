@@ -1,0 +1,95 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: expose the MT7916 TRY1 generation table
+
+Reuse the firmware mapping and check the loaded image size before
+reading the tag, so a shorter image cannot reuse a stale tag. Only
+publish the generation table for RX-only MT7916 firmware.
+
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -252,6 +252,7 @@
+ 		goto out;
+ 	}
+ 
+ 	memcpy_toio(addr, fw->data, fw->size);
++	ret = fw->size;
+ out:
+ 	release_firmware(fw);
+@@ -260,9 +261,10 @@
+ }
+ 
+ static int
+-airoha_npu_load_firmware_from_dts(struct device *dev, void __iomem *addr,
+-				  void __iomem *base)
++airoha_npu_load_firmware_from_dts(struct airoha_npu *npu, void __iomem *addr,
++				  void __iomem *base, struct resource *res)
+ {
++	struct device *dev = npu->dev;
+ 	const char *fw_names[2];
+ 	int ret;
+ 
+@@ -275,17 +277,23 @@
+ 	ret = airoha_npu_load_firmware(dev, addr, fw_names[0],
+ 				       NPU_EN7581_FIRMWARE_RV32_MAX_SIZE);
+-	if (ret)
++	if (ret < 0)
+ 		return ret;
+ 
++	if (npu->mt7916_rx_only && res->start == 0x84000000 &&
++	    resource_size(res) >= SZ_256K && ret == SZ_256K &&
++	    readl(addr + 0x3f53c) == 0x31595254)
++		npu->mt7916_retry_gen = addr + 0x3f540;
++
+ 	return airoha_npu_load_firmware(dev, base + REG_NPU_LOCAL_SRAM,
+ 					fw_names[1],
+ 					NPU_EN7581_FIRMWARE_DATA_MAX_SIZE);
+ }
+ 
+-static int airoha_npu_run_firmware(struct device *dev, void __iomem *base,
++static int airoha_npu_run_firmware(struct airoha_npu *npu, void __iomem *base,
+ 				   struct resource *res)
+ {
+ 	const struct airoha_npu_soc_data *soc;
++	struct device *dev = npu->dev;
+ 	void __iomem *addr;
+ 	int ret;
+ 
+@@ -301,12 +309,12 @@
+ 	 * dts if available.
+ 	 */
+ 	if (of_find_property(dev->of_node, "firmware-name", NULL))
+-		return airoha_npu_load_firmware_from_dts(dev, addr, base);
++		return airoha_npu_load_firmware_from_dts(npu, addr, base, res);
+ 
+ 	/* Load rv32 npu firmware */
+ 	ret = airoha_npu_load_firmware(dev, addr, soc->fw_rv32.name,
+ 				       soc->fw_rv32.max_size);
+-	if (ret)
++	if (ret < 0)
+ 		return ret;
+ 
+ 	/* Load data npu firmware */
+@@ -875,9 +883,9 @@
+-	err = airoha_npu_run_firmware(dev, base, &res);
+-	if (err)
+-		return err;
+-
+ 	npu->mt7916_rx_only =
+ 		of_property_read_bool(dev->of_node, "airoha,npu-mt7916-rx");
++	err = airoha_npu_run_firmware(npu, base, &res);
++	if (err < 0)
++		return err;
++
+ 	if (npu->mt7916_rx_only) {
+ 		npu->hostadpt_desc =
+ 			dmam_alloc_coherent(dev, AIROHA_NPU_HOSTADPT_TOTAL_BYTES,
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -283,6 +283,7 @@
+ 	void *hostadpt_buf[AIROHA_NPU_HOSTADPT_NUM_RINGS];
+ 	dma_addr_t hostadpt_buf_dma[AIROHA_NPU_HOSTADPT_NUM_RINGS];
+ 	bool mt7916_rx_only;
++	u16 __iomem *mt7916_retry_gen;
+ 	bool wlan_mem_initialized;
+ 
+ 	struct {
