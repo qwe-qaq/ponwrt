@@ -1,19 +1,20 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=2
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
 
 # The MT7916 RX path needs the Airoha NPU queue implementation.
 ifneq ($(CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware),)
+PKG_RELEASE:=3
 PKG_SOURCE_URL:=https://github.com/pbs05/mt76
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_DATE:=2026-12-19
 PKG_SOURCE_VERSION:=5971819bec208570ae56cb391b5a9ee3a2d89101
 PKG_MIRROR_HASH:=d71b100abc9d2c63a0bffe28426d6550917992bb965d06870e49ec188c046242
 else
+PKG_RELEASE:=2
 PKG_SOURCE_URL:=https://github.com/openwrt/mt76
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_DATE:=2026-12-09
@@ -26,6 +27,7 @@ PKG_USE_NINJA:=0
 PKG_BUILD_PARALLEL:=1
 
 PKG_CONFIG_DEPENDS += \
+	CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware \
 	CONFIG_PACKAGE_kmod-mt76-usb \
 	CONFIG_PACKAGE_kmod-mt76x02-common \
 	CONFIG_PACKAGE_kmod-mt76x0-common \
@@ -41,6 +43,13 @@ STAMP_CONFIGURED_DEPENDS := $(STAGING_DIR)/usr/include/mac80211-backport/backpor
 include $(INCLUDE_DIR)/kernel.mk
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
+
+ifneq ($(CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware),)
+define Build/Patch
+	$(Build/Patch/Default)
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-airoha,airoha/)
+endef
+endif
 
 CMAKE_SOURCE_DIR:=$(PKG_BUILD_DIR)/tools
 CMAKE_BINARY_DIR:=$(PKG_BUILD_DIR)/tools
